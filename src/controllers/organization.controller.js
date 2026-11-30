@@ -53,7 +53,10 @@ export class OrganizationController {
       });
 
       return res.status(200).json({
-        organization: req.organization,
+        organization: {
+          ...req.organization,
+          default_theme: req.organization?.dashboard_layout?.defaultTheme || 'light'
+        },
         subscription: req.subscription,
         entitlements: req.entitlements,
         ...details
@@ -104,7 +107,13 @@ export class OrganizationController {
         if (b.completionPolicy) settingUpdates.completion_policy = { ...settings.completion_policy, ...b.completionPolicy };
         if (b.securityPolicy) settingUpdates.security_policy = { ...settings.security_policy, ...b.securityPolicy };
         if (b.retentionPolicy) settingUpdates.retention_policy = { ...settings.retention_policy, ...b.retentionPolicy };
-        if (b.dashboardLayout) settingUpdates.dashboard_layout = { ...settings.dashboard_layout, ...b.dashboardLayout };
+        if (b.dashboardLayout || b.defaultTheme !== undefined) {
+          settingUpdates.dashboard_layout = {
+            ...settings.dashboard_layout,
+            ...(b.dashboardLayout || {}),
+            ...(b.defaultTheme !== undefined ? { defaultTheme: b.defaultTheme === 'dark' ? 'dark' : 'light' } : {})
+          };
+        }
 
         if (Object.keys(settingUpdates).length > 0) {
           await settings.update(settingUpdates, { transaction: t });

@@ -104,6 +104,20 @@ export class EngagementController {
     }
   }
 
+  static async clearNotifications(req, res, next) {
+    try {
+      const deletedCount = await withTenantContext(req.organizationId, async (t) => {
+        return Notification.destroy({
+          where: { organization_id: req.organizationId, user_id: req.user.id },
+          transaction: t
+        });
+      });
+      return res.status(200).json({ success: true, deletedCount });
+    } catch (err) {
+      next(err);
+    }
+  }
+
   static async listSurveys(req, res, next) {
     try {
       const surveys = await withTenantContext(req.organizationId, async (t) => {

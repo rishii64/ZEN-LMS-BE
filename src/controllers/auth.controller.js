@@ -7,6 +7,7 @@ import {
   OrganizationSetting,
   OrganizationModule,
   PlatformAnnouncement,
+  PlatformSetting,
   Role,
   RolePermission,
   Permission,
@@ -36,7 +37,34 @@ import { env } from '../config/env.js';
 import { AuthView } from '../views/auth.view.js';
 import { ApiView } from '../views/api.view.js';
 
+const DEFAULT_PLATFORM_BRANDING = {
+  platformName: 'ZenLearn SaaS',
+  tagline: 'Platform Control',
+  primaryColor: '#2563eb',
+  secondaryColor: '#0f172a',
+  defaultTheme: 'light'
+};
+
 export class AuthController {
+  static async publicBranding(_req, res, next) {
+    try {
+      const brandingSetting = await withPlatformContext(async (t) => {
+        return PlatformSetting.findOne({
+          where: { key: 'platform_branding' },
+          transaction: t
+        });
+      });
+      return res.status(200).json({
+        success: true,
+        platformBranding: {
+          ...DEFAULT_PLATFORM_BRANDING,
+          ...(brandingSetting?.value || {})
+        }
+      });
+    } catch (err) {
+      next(err);
+    }
+  }
   static async login(req, res, next) {
     try {
       const { identifier, password, organizationId, mfaCode } = req.body;
@@ -265,7 +293,7 @@ export class AuthController {
                   model: OrganizationSetting,
                   as: 'settings',
                   required: false,
-                  attributes: ['primary_color', 'secondary_color', 'terminology', 'logo_url']
+                  attributes: ['primary_color', 'secondary_color', 'terminology', 'logo_url', 'dashboard_layout']
                 },
                 {
                   model: OrganizationModule,
@@ -290,7 +318,12 @@ export class AuthController {
           transaction: t
         });
 
-        return { memberships, activeMembership, announcements };
+        const brandingSetting = await PlatformSetting.findOne({
+          where: { key: 'platform_branding' },
+          transaction: t
+        });
+
+        return { memberships, activeMembership, announcements, brandingSetting };
       });
 
       let permissions = {};
@@ -365,6 +398,7 @@ export class AuthController {
               organization_type: activeOrgModel.organization_type,
               primary_color: activeOrgModel.settings?.primary_color || '#2563eb',
               secondary_color: activeOrgModel.settings?.secondary_color || '#0f172a',
+              default_theme: activeOrgModel.settings?.dashboard_layout?.defaultTheme || 'light',
               logo_url: activeOrgModel.settings?.logo_url || null,
               terminology: activeOrgModel.settings?.terminology || {}
             },
@@ -419,6 +453,10 @@ export class AuthController {
           jobTitle: m.job_title
         })),
         announcements: context.announcements,
+        platformBranding: {
+          ...DEFAULT_PLATFORM_BRANDING,
+          ...(context.brandingSetting?.value || {})
+        },
         permissions
       });
     } catch (err) {

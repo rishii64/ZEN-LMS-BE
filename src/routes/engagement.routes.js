@@ -25,3 +25,4 @@ export const notificationsRouter = express.Router();
 notificationsRouter.use(requireAuth, resolveTenant);
 notificationsRouter.get('/', EngagementController.listNotifications);
 notificationsRouter.patch('/:id/read', EngagementController.markNotificationRead);
+notificationsRouter.delete('/', EngagementController.clearNotifications);

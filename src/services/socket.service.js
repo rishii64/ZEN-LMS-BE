@@ -70,6 +70,11 @@ export function emitAnnouncement(announcement) {
   io.to('platform').emit('platform:announcement', announcement);
 }
 
+export function emitAnnouncementsCleared() {
+  if (!io) return;
+  io.to('platform').emit('platform:announcements_cleared');
+}
+
 export function emitUserNotification(userId, notification) {
   if (!io || !userId || !notification) return;
   io.to(`user:${userId}`).emit('notification:new', notification);

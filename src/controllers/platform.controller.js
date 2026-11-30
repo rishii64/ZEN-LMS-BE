@@ -23,7 +23,10 @@ import { hashPassword, randomToken } from '../utils/crypto.js';
 import { NotFoundError, BadRequestError } from '../utils/errors.js';
 import { parsePagination, paginatedResponse } from '../utils/pagination.js';
 import { auditFromReq } from '../services/audit.service.js';
-import { emitAnnouncement } from '../services/socket.service.js';
+import { emitAnnouncement, emitAnnouncementsCleared } from '../services/socket.service.js';
+import { sendTenantInviteEmail } from '../services/mail.service.js';
+import { env } from '../config/env.js';
+import { logger } from '../config/logger.js';
 
 export class PlatformController {
   static async getDashboard(_req, res, next) {
@@ -288,7 +291,7 @@ export class PlatformController {
         });
 
         const orgIds = rows.map((o) => o.id);
-        const [memCounts, courseCounts] = orgIds.length
+        const [memCounts, courseCounts, pendingInvites] = orgIds.length
           ? await Promise.all([
               OrganizationMembership.findAll({
                 where: { organization_id: { [Op.in]: orgIds } },
@@ -303,15 +306,29 @@ export class PlatformController {
                 group: ['organization_id'],
                 raw: true,
                 transaction: t
+              }),
+              UserInvitation.findAll({
+                where: {
+                  organization_id: { [Op.in]: orgIds },
+                  status: 'pending',
+                  expires_at: { [Op.gt]: new Date() }
+                },
+                order: [['created_at', 'DESC']],
+                transaction: t
               })
             ])
-          : [[], []];
+          : [[], [], []];
 
         const memMap = new Map(memCounts.map((r) => [r.organization_id, Number(r.cnt)]));
         const courseMap = new Map(courseCounts.map((r) => [r.organization_id, Number(r.cnt)]));
+        const inviteMap = new Map();
+        for (const inv of pendingInvites) {
+          if (!inviteMap.has(inv.organization_id)) inviteMap.set(inv.organization_id, inv);
+        }
 
         const formatted = rows.map((org) => {
           const currentSub = org.subscriptions?.[0] || null;
+          const pendingInvite = inviteMap.get(org.id) || null;
           return {
             ...org.toJSON(),
             plan_name: currentSub?.plan?.name || null,
@@ -319,7 +336,10 @@ export class PlatformController {
             subscription_status: currentSub?.status || null,
             current_period_end: currentSub?.current_period_end || null,
             users_count: memMap.get(org.id) || 0,
-            courses_count: courseMap.get(org.id) || 0
+            courses_count: courseMap.get(org.id) || 0,
+            pending_invite_token: pendingInvite?.token || null,
+            pending_invite_email: pendingInvite?.email || null,
+            pending_invite_expires_at: pendingInvite?.expires_at || null
           };
         });
 
@@ -493,10 +513,80 @@ export class PlatformController {
         planId: b.planId
       });
 
+      if (!b.adminTemporaryPassword && result.inviteToken) {
+        const inviteUrl = `${env.APP_BASE_URL}/accept-invite?token=${encodeURIComponent(result.inviteToken)}`;
+        sendTenantInviteEmail({
+          to: b.adminEmail,
+          fullName: b.adminFullName,
+          organizationName: result.organization.name,
+          inviteToken: result.inviteToken,
+          inviteUrl
+        }).catch((mailErr) => {
+          logger.warn({ err: mailErr.message, email: b.adminEmail }, 'Failed to send tenant onboarding invite email');
+        });
+      }
+
       return res.status(201).json({
         success: true,
         message: 'Organization created successfully',
         ...result
+      });
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  static async resendTenantInvite(req, res, next) {
+    try {
+      const payload = await withPlatformContext(async (t) => {
+        const org = await Organization.findByPk(req.params.id, { transaction: t });
+        if (!org) throw new NotFoundError('Organization');
+
+        let inv = await UserInvitation.findOne({
+          where: {
+            organization_id: org.id,
+            status: 'pending',
+            expires_at: { [Op.gt]: new Date() }
+          },
+          order: [['created_at', 'DESC']],
+          transaction: t
+        });
+
+        if (!inv) {
+          const token = randomToken(24);
+          inv = await UserInvitation.create(
+            {
+              organization_id: org.id,
+              email: org.contact_email,
+              full_name: `${org.name} Admin`,
+              token,
+              is_org_admin: true,
+              invited_by: req.user.id,
+              expires_at: new Date(Date.now() + 7 * 86400 * 1000)
+            },
+            { transaction: t }
+          );
+        }
+
+        return { org, inv };
+      });
+
+      const inviteUrl = `${env.APP_BASE_URL}/accept-invite?token=${encodeURIComponent(payload.inv.token)}`;
+      await sendTenantInviteEmail({
+        to: payload.inv.email,
+        fullName: payload.inv.full_name,
+        organizationName: payload.org.name,
+        inviteToken: payload.inv.token,
+        inviteUrl
+      }).catch((mailErr) => {
+        logger.warn({ err: mailErr.message, email: payload.inv.email }, 'Failed to resend tenant invite email');
+      });
+
+      return res.status(200).json({
+        success: true,
+        inviteToken: payload.inv.token,
+        email: payload.inv.email,
+        inviteUrl
       });
     } catch (err) {
       next(err);
@@ -691,6 +781,20 @@ export class PlatformController {
     }
   }
 
+  static async clearAnnouncements(req, res, next) {
+    try {
+      const deletedCount = await withPlatformContext(async (t) => {
+        return PlatformAnnouncement.destroy({ where: {}, transaction: t });
+      });
+
+      await auditFromReq(req, 'announcement.clear_all', 'platform_announcement', null, { deletedCount });
+      emitAnnouncementsCleared();
+      return res.status(200).json({ success: true, deletedCount });
+    } catch (err) {
+      next(err);
+    }
+  }
+
   static async getPlatformSettings(_req, res, next) {
     try {
       const settings = await withPlatformContext(async (t) => {
@@ -706,9 +810,23 @@ export class PlatformController {
     try {
       const { key } = req.params;
       const { value, description } = req.body;
+      if (value === undefined || value === null || typeof value !== 'object') {
+        throw new BadRequestError('Setting value must be a JSON object');
+      }
 
-      const [setting] = await withPlatformContext(async (t) => {
-        return PlatformSetting.upsert(
+      const setting = await withPlatformContext(async (t) => {
+        const existing = await PlatformSetting.findOne({ where: { key }, transaction: t });
+        if (existing) {
+          return existing.update(
+            {
+              value,
+              description: description !== undefined ? description : existing.description,
+              updated_by: req.user.id
+            },
+            { transaction: t }
+          );
+        }
+        return PlatformSetting.create(
           {
             key,
             value,

@@ -21,6 +21,7 @@ const acceptInviteSchema = z.object({
   phone: z.string().max(40).optional()
 });
 
+authRouter.get('/branding', AuthController.publicBranding);
 authRouter.post('/login', authLimiter, validate(loginSchema), AuthController.login);
 authRouter.post('/refresh', authLimiter, AuthController.refreshToken);
 authRouter.post('/logout', requireAuth, AuthController.logout);

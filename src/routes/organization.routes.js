@@ -27,7 +27,8 @@ const updateOrgSchema = z.object({
   completionPolicy: z.record(z.any()).optional(),
   securityPolicy: z.record(z.any()).optional(),
   retentionPolicy: z.record(z.any()).optional(),
-  dashboardLayout: z.record(z.any()).optional()
+  dashboardLayout: z.record(z.any()).optional(),
+  defaultTheme: z.enum(['light', 'dark']).optional()
 });
 
 organizationsRouter.get('/current', OrganizationController.getCurrent);
