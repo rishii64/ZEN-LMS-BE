@@ -148,4 +148,73 @@ export class LearningPathController {
       next(err);
     }
   }
+
+  static async updateLearningPath(req, res, next) {
+    try {
+      const b = req.body;
+      const updated = await withTenantContext(req.organizationId, async (t) => {
+        const lp = await LearningPath.findOne({
+          where: { organization_id: req.organizationId, id: req.params.id },
+          transaction: t
+        });
+        if (!lp) throw new NotFoundError('Learning Path');
+
+        const updates = {};
+        if (b.title !== undefined) updates.title = b.title;
+        if (b.description !== undefined) updates.description = b.description;
+        if (b.isMandatory !== undefined) updates.is_mandatory = Boolean(b.isMandatory);
+        if (b.status !== undefined) updates.status = b.status;
+        if (b.estimatedHours !== undefined) updates.estimated_hours = Number(b.estimatedHours) || 0;
+        await lp.update(updates, { transaction: t });
+
+        if (Array.isArray(b.courseIds)) {
+          await LearningPathItem.destroy({
+            where: { organization_id: req.organizationId, learning_path_id: lp.id },
+            transaction: t
+          });
+          let order = 1;
+          for (const courseId of b.courseIds) {
+            await LearningPathItem.create(
+              {
+                organization_id: req.organizationId,
+                learning_path_id: lp.id,
+                course_id: courseId,
+                sort_order: order++,
+                is_required: true
+              },
+              { transaction: t }
+            );
+          }
+        }
+        return lp;
+      });
+
+      await auditFromReq(req, 'learning_path.updated', 'learning_path', updated.id, { title: updated.title });
+      return res.status(200).json({ data: updated });
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  static async deleteLearningPath(req, res, next) {
+    try {
+      const deleted = await withTenantContext(req.organizationId, async (t) => {
+        const lp = await LearningPath.findOne({
+          where: { organization_id: req.organizationId, id: req.params.id },
+          transaction: t
+        });
+        if (!lp) throw new NotFoundError('Learning Path');
+        await LearningPathItem.destroy({
+          where: { organization_id: req.organizationId, learning_path_id: lp.id },
+          transaction: t
+        });
+        await lp.destroy({ transaction: t });
+        return lp;
+      });
+      await auditFromReq(req, 'learning_path.deleted', 'learning_path', deleted.id, { title: deleted.title });
+      return res.status(200).json({ success: true, message: 'Learning Path deleted' });
+    } catch (err) {
+      next(err);
+    }
+  }
 }

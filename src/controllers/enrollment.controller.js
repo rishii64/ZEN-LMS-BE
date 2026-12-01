@@ -142,8 +142,37 @@ export class EnrollmentController {
         targets = [...new Set(targets)];
         if (targets.length === 0) targets = [req.membership.id];
 
+        const isSelfOnly = !req.body.membershipIds?.length && !req.body.departmentId;
         const inserted = [];
         for (const mId of targets) {
+          if (
+            Array.isArray(course.prerequisite_course_ids) &&
+            course.prerequisite_course_ids.length > 0 &&
+            (isSelfOnly ? mId === req.membership.id : !req.membership.is_org_admin)
+          ) {
+            const completedPrereqs = await CompletionRecord.findAll({
+              where: {
+                organization_id: req.organizationId,
+                membership_id: mId,
+                course_id: { [Op.in]: course.prerequisite_course_ids },
+                is_course_completed: true
+              },
+              attributes: ['course_id'],
+              transaction: t
+            });
+            const completedIds = new Set(completedPrereqs.map((r) => r.course_id));
+            const missingIds = course.prerequisite_course_ids.filter((pid) => !completedIds.has(pid));
+            if (missingIds.length > 0) {
+              const missingCourses = await Course.findAll({
+                where: { organization_id: req.organizationId, id: { [Op.in]: missingIds } },
+                attributes: ['title'],
+                transaction: t
+              });
+              const names = missingCourses.map((c) => c.title).join(', ') || 'required prerequisite course(s)';
+              throw new BadRequestError(`Complete prerequisite course(s) first: ${names}`);
+            }
+          }
+
           let status = 'active';
           let waitlistPos = null;
 

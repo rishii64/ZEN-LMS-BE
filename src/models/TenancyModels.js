@@ -42,6 +42,7 @@ export class Organization extends Model { }
 Organization.init(
   {
     id: { type: DataTypes.UUID, defaultValue: DataTypes.UUIDV4, primaryKey: true },
+    parent_organization_id: { type: DataTypes.UUID, allowNull: true },
     slug: { type: DataTypes.STRING(100), allowNull: false, unique: true },
     name: { type: DataTypes.STRING(200), allowNull: false },
     legal_name: { type: DataTypes.STRING(200) },

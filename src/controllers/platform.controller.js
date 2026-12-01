@@ -27,6 +27,7 @@ import { emitAnnouncement, emitAnnouncementsCleared } from '../services/socket.s
 import { sendTenantInviteEmail } from '../services/mail.service.js';
 import { env } from '../config/env.js';
 import { logger } from '../config/logger.js';
+import { resolvePlanStorageOptions } from '../config/planStorage.js';
 
 export class PlatformController {
   static async getDashboard(_req, res, next) {
@@ -101,6 +102,18 @@ export class PlatformController {
               as: 'subscriptions',
               required: false,
               include: [{ model: SubscriptionPlan, as: 'plan', required: false }]
+            },
+            {
+              model: Organization,
+              as: 'parentOrganization',
+              attributes: ['id', 'name', 'slug'],
+              required: false
+            },
+            {
+              model: OrganizationModule,
+              as: 'modules',
+              attributes: ['id', 'module_key', 'is_enabled', 'source'],
+              required: false
             }
           ],
           order: [['created_at', 'DESC']],
@@ -281,6 +294,18 @@ export class PlatformController {
               as: 'subscriptions',
               required: false,
               include: [{ model: SubscriptionPlan, as: 'plan', required: false }]
+            },
+            {
+              model: Organization,
+              as: 'parentOrganization',
+              attributes: ['id', 'name', 'slug'],
+              required: false
+            },
+            {
+              model: OrganizationModule,
+              as: 'modules',
+              attributes: ['id', 'module_key', 'is_enabled', 'source'],
+              required: false
             }
           ],
           distinct: true,
@@ -335,6 +360,8 @@ export class PlatformController {
             plan_code: currentSub?.plan?.code || null,
             subscription_status: currentSub?.status || null,
             current_period_end: currentSub?.current_period_end || null,
+            parent_organization_name: org.parentOrganization?.name || null,
+            modules: org.modules || [],
             users_count: memMap.get(org.id) || 0,
             courses_count: courseMap.get(org.id) || 0,
             pending_invite_token: pendingInvite?.token || null,
@@ -361,8 +388,14 @@ export class PlatformController {
 
         const orgStatus = b.activateImmediately ? 'active' : 'pending_approval';
 
+        if (b.parentOrganizationId) {
+          const parentOrg = await Organization.findByPk(b.parentOrganizationId, { transaction: t });
+          if (!parentOrg) throw new NotFoundError('Parent Organization');
+        }
+
         const org = await Organization.create(
           {
+            parent_organization_id: b.parentOrganizationId || null,
             slug: b.slug,
             name: b.name,
             legal_name: b.legalName || b.name,
@@ -598,7 +631,10 @@ export class PlatformController {
       const org = await withPlatformContext(async (t) => {
         const record = await Organization.findByPk(req.params.id, {
           include: [
+            { model: Organization, as: 'parentOrganization', attributes: ['id', 'name', 'slug'] },
+            { model: Organization, as: 'subsidiaries', attributes: ['id', 'name', 'slug', 'status'] },
             { model: OrganizationSetting, as: 'settings' },
+            { model: OrganizationModule, as: 'modules' },
             {
               model: OrganizationSubscription,
               as: 'subscriptions',
@@ -656,6 +692,100 @@ export class PlatformController {
     }
   }
 
+  static async updateOrganization(req, res, next) {
+    try {
+      const b = req.body;
+      const updated = await withPlatformContext(async (t) => {
+        const org = await Organization.findByPk(req.params.id, { transaction: t });
+        if (!org) throw new NotFoundError('Organization');
+
+        const updates = {};
+        if (b.name) updates.name = b.name;
+        if (b.industry !== undefined) updates.industry = b.industry;
+        if (b.organizationType) updates.organization_type = b.organizationType;
+        if (b.contactEmail) updates.contact_email = b.contactEmail;
+        if (b.contactPhone !== undefined) updates.contact_phone = b.contactPhone;
+        if (b.country !== undefined) updates.country = b.country;
+
+        if (b.parentOrganizationId !== undefined) {
+          if (b.parentOrganizationId === org.id) {
+            throw new BadRequestError('An organization cannot be its own parent');
+          }
+          if (b.parentOrganizationId) {
+            const parent = await Organization.findByPk(b.parentOrganizationId, { transaction: t });
+            if (!parent) throw new NotFoundError('Parent Organization');
+            if (parent.parent_organization_id === org.id) {
+              throw new BadRequestError('Circular parent organization relationship is not allowed');
+            }
+          }
+          updates.parent_organization_id = b.parentOrganizationId || null;
+        }
+
+        await org.update(updates, { transaction: t });
+        return org;
+      });
+
+      await auditFromReq(req, 'organization.update', 'organization', updated.id, b);
+      return res.status(200).json({ success: true, data: updated });
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  static async updateOrganizationModules(req, res, next) {
+    try {
+      const items = Array.isArray(req.body?.modules)
+        ? req.body.modules
+        : req.body?.moduleKey
+          ? [{ moduleKey: req.body.moduleKey, isEnabled: Boolean(req.body.isEnabled) }]
+          : [];
+
+      if (items.length === 0) {
+        throw new BadRequestError('Provide modules array or moduleKey/isEnabled');
+      }
+
+      const modules = await withPlatformContext(async (t) => {
+        const org = await Organization.findByPk(req.params.id, { transaction: t });
+        if (!org) throw new NotFoundError('Organization');
+
+        for (const item of items) {
+          if (!item.moduleKey) continue;
+          const existing = await OrganizationModule.findOne({
+            where: { organization_id: org.id, module_key: item.moduleKey },
+            transaction: t
+          });
+          if (existing) {
+            await existing.update(
+              { is_enabled: Boolean(item.isEnabled), source: 'override' },
+              { transaction: t }
+            );
+          } else {
+            await OrganizationModule.create(
+              {
+                organization_id: org.id,
+                module_key: item.moduleKey,
+                is_enabled: Boolean(item.isEnabled),
+                source: 'override'
+              },
+              { transaction: t }
+            );
+          }
+        }
+
+        return OrganizationModule.findAll({
+          where: { organization_id: org.id },
+          order: [['module_key', 'ASC']],
+          transaction: t
+        });
+      });
+
+      await auditFromReq(req, 'organization.modules_updated', 'organization', req.params.id, { modules: items });
+      return res.status(200).json({ success: true, data: modules });
+    } catch (err) {
+      next(err);
+    }
+  }
+
   static async listPlans(_req, res, next) {
     try {
       const plans = await withPlatformContext(async (t) => {
@@ -665,7 +795,14 @@ export class PlatformController {
           transaction: t
         });
       });
-      return res.status(200).json({ success: true, data: plans });
+      const enriched = plans.map((p) => {
+        const json = p.toJSON();
+        return {
+          ...json,
+          storageOptions: resolvePlanStorageOptions(json.code, json.metadata)
+        };
+      });
+      return res.status(200).json({ success: true, data: enriched });
     } catch (err) {
       next(err);
     }
@@ -689,7 +826,11 @@ export class PlatformController {
             max_users: b.maxUsers,
             max_courses: b.maxCourses,
             max_storage_bytes: b.maxStorageBytes,
-            max_custom_roles: b.maxCustomRoles ?? 10
+            max_custom_roles: b.maxCustomRoles ?? 10,
+            metadata: {
+              ...(b.metadata || {}),
+              ...(b.storageOptions ? { storageOptions: b.storageOptions } : {})
+            }
           },
           { transaction: t }
         );
@@ -712,6 +853,47 @@ export class PlatformController {
 
       await auditFromReq(req, 'plan.create', 'subscription_plan', plan.id, { code: plan.code });
       return res.status(201).json({ success: true, data: plan });
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  static async updatePlan(req, res, next) {
+    try {
+      const b = req.body;
+      const updated = await withPlatformContext(async (t) => {
+        const plan = await SubscriptionPlan.findByPk(req.params.id, { transaction: t });
+        if (!plan) throw new NotFoundError('Subscription Plan');
+
+        const updates = {};
+        if (b.name) updates.name = b.name;
+        if (b.description !== undefined) updates.description = b.description;
+        if (b.monthlyPriceCents !== undefined) updates.monthly_price_cents = Number(b.monthlyPriceCents);
+        if (b.annualPriceCents !== undefined) updates.annual_price_cents = Number(b.annualPriceCents);
+        if (b.maxUsers !== undefined) updates.max_users = Number(b.maxUsers);
+        if (b.maxCourses !== undefined) updates.max_courses = Number(b.maxCourses);
+        if (b.maxStorageBytes !== undefined) updates.max_storage_bytes = Number(b.maxStorageBytes);
+        if (b.maxCustomRoles !== undefined) updates.max_custom_roles = Number(b.maxCustomRoles);
+        if (b.storageOptions && typeof b.storageOptions === 'object') {
+          updates.metadata = {
+            ...(plan.metadata || {}),
+            storageOptions: {
+              ...resolvePlanStorageOptions(plan.code, plan.metadata),
+              ...b.storageOptions
+            }
+          };
+        }
+
+        await plan.update(updates, { transaction: t });
+        return plan;
+      });
+
+      await auditFromReq(req, 'plan.update', 'subscription_plan', updated.id, { code: updated.code });
+      const json = updated.toJSON();
+      return res.status(200).json({
+        success: true,
+        data: { ...json, storageOptions: resolvePlanStorageOptions(json.code, json.metadata) }
+      });
     } catch (err) {
       next(err);
     }

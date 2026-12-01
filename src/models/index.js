@@ -96,12 +96,16 @@ import {
   AuditLog,
   IntegrationConnection,
   WebhookDelivery,
-  BackgroundJobRecord
+  BackgroundJobRecord,
+  ShortLink
 } from './EngagementOpsModels.js';
 
 // --- Associations ---
 
 // Tenancy & Subscriptions
+Organization.belongsTo(Organization, { foreignKey: 'parent_organization_id', as: 'parentOrganization' });
+Organization.hasMany(Organization, { foreignKey: 'parent_organization_id', as: 'subsidiaries' });
+
 Organization.hasOne(OrganizationSetting, { foreignKey: 'organization_id', as: 'settings' });
 OrganizationSetting.belongsTo(Organization, { foreignKey: 'organization_id', as: 'organization' });
 
@@ -160,6 +164,7 @@ Department.hasMany(OrganizationMembership, { foreignKey: 'primary_department_id'
 Organization.hasMany(Course, { foreignKey: 'organization_id', as: 'courses' });
 Course.belongsTo(Organization, { foreignKey: 'organization_id', as: 'organization' });
 Course.belongsTo(Category, { foreignKey: 'category_id', as: 'category' });
+Course.belongsTo(ContentAsset, { foreignKey: 'thumbnail_asset_id', as: 'thumbnailAsset' });
 
 Course.hasMany(CourseVersion, { foreignKey: 'course_id', as: 'versions' });
 CourseVersion.belongsTo(Course, { foreignKey: 'course_id', as: 'course' });
@@ -169,6 +174,8 @@ Module.belongsTo(Course, { foreignKey: 'course_id', as: 'course' });
 
 Module.hasMany(Lesson, { foreignKey: 'module_id', as: 'lessons' });
 Lesson.belongsTo(Module, { foreignKey: 'module_id', as: 'module' });
+Lesson.belongsTo(ContentAsset, { foreignKey: 'asset_id', as: 'mediaAsset' });
+Lesson.belongsTo(ContentAsset, { foreignKey: 'caption_asset_id', as: 'captionAsset' });
 
 // Delivery & Enrollments
 Course.hasMany(Enrollment, { foreignKey: 'course_id', as: 'enrollments' });
@@ -304,5 +311,6 @@ export {
   AuditLog,
   IntegrationConnection,
   WebhookDelivery,
-  BackgroundJobRecord
+  BackgroundJobRecord,
+  ShortLink
 };

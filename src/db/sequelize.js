@@ -53,6 +53,25 @@ export async function withPlatformContext(fn) {
 export async function testConnection() {
   try {
     await sequelize.authenticate();
+    await sequelize.query(
+      'ALTER TABLE organizations ADD COLUMN IF NOT EXISTS parent_organization_id UUID REFERENCES organizations(id) ON DELETE SET NULL;'
+    );
+    await sequelize.query(`
+      CREATE TABLE IF NOT EXISTS short_links (
+        code VARCHAR(24) PRIMARY KEY,
+        organization_id UUID REFERENCES organizations(id) ON DELETE CASCADE,
+        target_type VARCHAR(30) NOT NULL,
+        target_id UUID,
+        asset_id UUID,
+        target_path TEXT,
+        is_public BOOLEAN NOT NULL DEFAULT FALSE,
+        expires_at TIMESTAMPTZ,
+        created_by UUID,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+    `);
+    await sequelize.query('ALTER TABLE courses ADD COLUMN IF NOT EXISTS short_code VARCHAR(24);');
+    await sequelize.query('CREATE UNIQUE INDEX IF NOT EXISTS idx_courses_short_code ON courses(short_code) WHERE short_code IS NOT NULL;');
     logger.info('Sequelize PostgreSQL connection established successfully.');
     return true;
   } catch (err) {

@@ -15,6 +15,7 @@ import {
 } from '../models/index.js';
 import { NotFoundError, BadRequestError, ForbiddenError } from '../utils/errors.js';
 import { env } from '../config/env.js';
+import { resolvePlanStorageOptions } from '../config/planStorage.js';
 import { auditFromReq, recordAudit } from '../services/audit.service.js';
 
 export class SubscriptionController {
@@ -28,7 +29,14 @@ export class SubscriptionController {
           transaction: t
         });
       });
-      return res.status(200).json({ data: plans });
+      const enriched = plans.map((p) => {
+        const json = p.toJSON();
+        return {
+          ...json,
+          storageOptions: resolvePlanStorageOptions(json.code, json.metadata)
+        };
+      });
+      return res.status(200).json({ data: enriched });
     } catch (err) {
       next(err);
     }

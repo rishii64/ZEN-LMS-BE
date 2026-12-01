@@ -20,6 +20,8 @@ const pathSchema = z.object({
 
 learningPathsRouter.get('/', requirePermission('learning_paths', 'view'), LearningPathController.listLearningPaths);
 learningPathsRouter.post('/', requirePermission('learning_paths', 'create'), validate(pathSchema), LearningPathController.createLearningPath);
+learningPathsRouter.patch('/:id', requirePermission('learning_paths', 'edit'), LearningPathController.updateLearningPath);
+learningPathsRouter.delete('/:id', requirePermission('learning_paths', 'delete'), LearningPathController.deleteLearningPath);
 learningPathsRouter.post('/:id/enroll', requirePermission('enrollments', 'create'), validate(z.object({
   membershipIds: z.array(z.string().uuid()).optional(),
   departmentId: z.string().uuid().optional()

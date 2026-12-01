@@ -17,7 +17,7 @@ export class DepartmentController {
   static async getHierarchy(req, res, next) {
     try {
       const data = await withTenantContext(req.organizationId, async (t) => {
-        const [units, locations, departments, teams, groups] = await Promise.all([
+        const [units, locations, departments, teams, groups, groupMembers] = await Promise.all([
           OrgUnit.findAll({
             where: { organization_id: req.organizationId },
             order: [['name', 'ASC']],
@@ -42,6 +42,10 @@ export class DepartmentController {
             where: { organization_id: req.organizationId },
             order: [['name', 'ASC']],
             transaction: t
+          }),
+          GroupMembership.findAll({
+            where: { organization_id: req.organizationId },
+            transaction: t
           })
         ]);
 
@@ -50,7 +54,8 @@ export class DepartmentController {
           locations,
           departments,
           teams,
-          groups
+          groups,
+          groupMembers
         };
       });
 

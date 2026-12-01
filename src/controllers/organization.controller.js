@@ -8,9 +8,10 @@ import {
   OrganizationMembership,
   withTenantContext
 } from '../models/index.js';
-import { EntitlementError, NotFoundError } from '../utils/errors.js';
+import { BadRequestError, EntitlementError, NotFoundError } from '../utils/errors.js';
 import { randomToken } from '../utils/crypto.js';
 import { auditFromReq } from '../services/audit.service.js';
+import { saveUploadedAsset } from '../services/storage.service.js';
 
 export class OrganizationController {
   static async getCurrent(req, res, next) {
@@ -55,7 +56,9 @@ export class OrganizationController {
       return res.status(200).json({
         organization: {
           ...req.organization,
-          default_theme: req.organization?.dashboard_layout?.defaultTheme || 'light'
+          default_theme: req.organization?.dashboard_layout?.defaultTheme || 'light',
+          storage_driver: req.entitlements?.limits?.storageDriver || 'local',
+          storage_options: req.entitlements?.limits?.storageOptions || {}
         },
         subscription: req.subscription,
         entitlements: req.entitlements,
@@ -107,11 +110,18 @@ export class OrganizationController {
         if (b.completionPolicy) settingUpdates.completion_policy = { ...settings.completion_policy, ...b.completionPolicy };
         if (b.securityPolicy) settingUpdates.security_policy = { ...settings.security_policy, ...b.securityPolicy };
         if (b.retentionPolicy) settingUpdates.retention_policy = { ...settings.retention_policy, ...b.retentionPolicy };
-        if (b.dashboardLayout || b.defaultTheme !== undefined) {
+        if (b.storageDriver !== undefined) {
+          const allowed = req.entitlements?.limits?.storageOptions?.allowedDrivers || ['local'];
+          if (!allowed.includes(b.storageDriver)) {
+            throw new BadRequestError(`Storage driver "${b.storageDriver}" is not available on your current subscription plan.`);
+          }
+        }
+        if (b.dashboardLayout || b.defaultTheme !== undefined || b.storageDriver !== undefined) {
           settingUpdates.dashboard_layout = {
             ...settings.dashboard_layout,
             ...(b.dashboardLayout || {}),
-            ...(b.defaultTheme !== undefined ? { defaultTheme: b.defaultTheme === 'dark' ? 'dark' : 'light' } : {})
+            ...(b.defaultTheme !== undefined ? { defaultTheme: b.defaultTheme === 'dark' ? 'dark' : 'light' } : {}),
+            ...(b.storageDriver !== undefined ? { storageDriver: b.storageDriver } : {})
           };
         }
 
@@ -124,6 +134,48 @@ export class OrganizationController {
 
       await auditFromReq(req, 'organization.update_settings', 'organization', req.organizationId, b);
       return res.status(200).json({ success: true, data: updated });
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  static async uploadLogo(req, res, next) {
+    try {
+      if (!req.file || !req.file.mimetype?.startsWith('image/')) {
+        throw new BadRequestError('Please upload a valid image file (PNG, JPG, WebP, or SVG)');
+      }
+
+      const asset = await saveUploadedAsset({
+        organizationId: req.organizationId,
+        userId: req.user.id,
+        file: req.file,
+        maxStorageBytes: req.entitlements?.limits?.maxStorageBytes ?? 5368709120,
+        currentStorageBytes: req.organization?.storage_used_bytes ?? 0,
+        maxFileSizeMb: req.entitlements?.limits?.storageOptions?.maxFileSizeMb,
+        isReusable: false,
+        isLogo: true
+      });
+
+      await withTenantContext(req.organizationId, async (t) => {
+        const [settings] = await OrganizationSetting.findOrCreate({
+          where: { organization_id: req.organizationId },
+          defaults: { organization_id: req.organizationId },
+          transaction: t
+        });
+        await settings.update({ logo_url: asset.shortUrl }, { transaction: t });
+      });
+
+      await auditFromReq(req, 'organization.logo_uploaded', 'organization', req.organizationId, {
+        assetId: asset.id,
+        shortUrl: asset.shortUrl
+      });
+
+      return res.status(201).json({
+        success: true,
+        logoUrl: asset.shortUrl,
+        shortCode: asset.shortCode,
+        data: asset
+      });
     } catch (err) {
       next(err);
     }

@@ -18,4 +18,6 @@ storageRouter.get('/download', StorageController.downloadAsset);
 storageRouter.use(requireAuth, resolveTenant);
 storageRouter.get('/assets', StorageController.listAssets);
 storageRouter.post('/upload', upload.single('file'), StorageController.uploadAsset);
+storageRouter.patch('/:assetId', StorageController.updateAsset);
+storageRouter.delete('/:assetId', StorageController.deleteAsset);
 storageRouter.get('/:assetId/signed-url', StorageController.getSignedUrl);

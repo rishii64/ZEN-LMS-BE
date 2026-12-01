@@ -4,6 +4,7 @@ import {
   Session,
   OrganizationMembership,
   Organization,
+  OrganizationDomain,
   OrganizationSetting,
   OrganizationModule,
   PlatformAnnouncement,
@@ -46,20 +47,57 @@ const DEFAULT_PLATFORM_BRANDING = {
 };
 
 export class AuthController {
-  static async publicBranding(_req, res, next) {
+  static async publicBranding(req, res, next) {
     try {
-      const brandingSetting = await withPlatformContext(async (t) => {
-        return PlatformSetting.findOne({
+      const hostCandidate = String(req.query.domain || req.headers['x-tenant-domain'] || req.hostname || '')
+        .split(':')[0]
+        .trim()
+        .toLowerCase();
+
+      const { brandingSetting, domainOrg } = await withPlatformContext(async (t) => {
+        const setting = await PlatformSetting.findOne({
           where: { key: 'platform_branding' },
           transaction: t
         });
+
+        let matchedOrg = null;
+        if (hostCandidate && !['localhost', '127.0.0.1'].includes(hostCandidate)) {
+          const dom = await OrganizationDomain.findOne({
+            where: { domain: hostCandidate, is_verified: true },
+            include: [
+              {
+                model: Organization,
+                as: 'organization',
+                where: { status: 'active' },
+                include: [{ model: OrganizationSetting, as: 'settings', required: false }]
+              }
+            ],
+            transaction: t
+          });
+          matchedOrg = dom?.organization || null;
+        }
+
+        return { brandingSetting: setting, domainOrg: matchedOrg };
       });
+
       return res.status(200).json({
         success: true,
         platformBranding: {
           ...DEFAULT_PLATFORM_BRANDING,
           ...(brandingSetting?.value || {})
-        }
+        },
+        organizationBranding: domainOrg
+          ? {
+              id: domainOrg.id,
+              name: domainOrg.name,
+              logoUrl: domainOrg.settings?.logo_url || null,
+              primaryColor: domainOrg.settings?.primary_color || '#2563eb',
+              secondaryColor: domainOrg.settings?.secondary_color || '#0f172a',
+              defaultTheme: domainOrg.settings?.dashboard_layout?.defaultTheme || 'light',
+              defaultLanguage: domainOrg.settings?.default_language || 'en',
+              timezone: domainOrg.settings?.timezone || 'UTC'
+            }
+          : null
       });
     } catch (err) {
       next(err);
@@ -287,13 +325,13 @@ export class AuthController {
               model: Organization,
               as: 'organization',
               where: { status: 'active' },
-              attributes: ['id', 'name', 'slug', 'status', 'organization_type'],
+              attributes: ['id', 'name', 'slug', 'status', 'organization_type', 'parent_organization_id'],
               include: [
                 {
                   model: OrganizationSetting,
                   as: 'settings',
                   required: false,
-                  attributes: ['primary_color', 'secondary_color', 'terminology', 'logo_url', 'dashboard_layout']
+                  attributes: ['primary_color', 'secondary_color', 'terminology', 'logo_url', 'timezone', 'default_language', 'date_format', 'time_format', 'dashboard_layout']
                 },
                 {
                   model: OrganizationModule,
@@ -392,6 +430,7 @@ export class AuthController {
         ? {
             organization: {
               id: activeOrgModel.id,
+              parent_organization_id: activeOrgModel.parent_organization_id || null,
               name: activeOrgModel.name,
               slug: activeOrgModel.slug,
               status: activeOrgModel.status,
@@ -400,6 +439,10 @@ export class AuthController {
               secondary_color: activeOrgModel.settings?.secondary_color || '#0f172a',
               default_theme: activeOrgModel.settings?.dashboard_layout?.defaultTheme || 'light',
               logo_url: activeOrgModel.settings?.logo_url || null,
+              timezone: activeOrgModel.settings?.timezone || 'UTC',
+              default_language: activeOrgModel.settings?.default_language || 'en',
+              date_format: activeOrgModel.settings?.date_format || 'YYYY-MM-DD',
+              time_format: activeOrgModel.settings?.time_format || 'HH:mm',
               terminology: activeOrgModel.settings?.terminology || {}
             },
             membership: {

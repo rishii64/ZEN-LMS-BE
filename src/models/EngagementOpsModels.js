@@ -322,3 +322,19 @@ BackgroundJobRecord.init(
   },
   { sequelize, tableName: 'background_job_records', modelName: 'BackgroundJobRecord', updatedAt: false }
 );
+
+export class ShortLink extends Model {}
+ShortLink.init(
+  {
+    code: { type: DataTypes.STRING(24), primaryKey: true },
+    organization_id: { type: DataTypes.UUID },
+    target_type: { type: DataTypes.STRING(30), allowNull: false },
+    target_id: { type: DataTypes.UUID },
+    asset_id: { type: DataTypes.UUID },
+    target_path: { type: DataTypes.TEXT },
+    is_public: { type: DataTypes.BOOLEAN, allowNull: false, defaultValue: false },
+    expires_at: { type: DataTypes.DATE },
+    created_by: { type: DataTypes.UUID }
+  },
+  { sequelize, tableName: 'short_links', modelName: 'ShortLink', updatedAt: false }
+);

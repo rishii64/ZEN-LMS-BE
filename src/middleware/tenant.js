@@ -1,5 +1,6 @@
 import { withPlatformContext, withTenantContext } from '../db/pool.js';
 import { ForbiddenError, UnauthorizedError } from '../utils/errors.js';
+import { resolvePlanStorageOptions } from '../config/planStorage.js';
 
 const SCOPE_RANK = {
   self: 1,
@@ -59,7 +60,23 @@ export async function resolveTenant(req, _res, next) {
     }
 
     const headerOrgId = req.headers['x-organization-id'];
-    const orgId = (typeof headerOrgId === 'string' && headerOrgId.trim()) || req.user.activeOrganizationId;
+    let orgId = (typeof headerOrgId === 'string' && headerOrgId.trim()) || req.user.activeOrganizationId;
+
+    if (!orgId) {
+      const hostHeader = String(req.headers['x-tenant-domain'] || req.headers['x-forwarded-host'] || req.hostname || '')
+        .split(':')[0]
+        .trim()
+        .toLowerCase();
+      if (hostHeader && !['localhost', '127.0.0.1'].includes(hostHeader)) {
+        orgId = await withPlatformContext(async (client) => {
+          const domRes = await client.query(
+            `SELECT organization_id FROM organization_domains WHERE domain = $1 AND is_verified = TRUE LIMIT 1`,
+            [hostHeader]
+          );
+          return domRes.rows[0]?.organization_id || null;
+        });
+      }
+    }
 
     if (!orgId) {
       throw new ForbiddenError('No active organization selected for this session', 'NO_ACTIVE_ORGANIZATION');
@@ -94,7 +111,7 @@ export async function resolveTenant(req, _res, next) {
       }
 
       const subRes = await client.query(
-        `SELECT os.*, sp.code AS plan_code, sp.name AS plan_name,
+        `SELECT os.*, sp.code AS plan_code, sp.name AS plan_name, sp.metadata AS plan_metadata,
                 sp.max_users AS plan_max_users, sp.max_courses AS plan_max_courses,
                 sp.max_storage_bytes AS plan_max_storage_bytes, sp.max_custom_roles AS plan_max_custom_roles
          FROM organization_subscriptions os
@@ -159,6 +176,7 @@ export async function resolveTenant(req, _res, next) {
     }
 
     const sub = context.subscription;
+    const storageOptions = resolvePlanStorageOptions(sub?.plan_code, sub?.plan_metadata || {});
     req.organization = context.org;
     req.organizationId = context.org.id;
     req.membership = context.membership;
@@ -169,7 +187,9 @@ export async function resolveTenant(req, _res, next) {
         maxUsers: sub?.custom_max_users ?? sub?.plan_max_users ?? 50,
         maxCourses: sub?.custom_max_courses ?? sub?.plan_max_courses ?? 25,
         maxStorageBytes: Number(sub?.custom_max_storage_bytes ?? sub?.plan_max_storage_bytes ?? 5368709120),
-        maxCustomRoles: sub?.plan_max_custom_roles ?? 10
+        maxCustomRoles: sub?.plan_max_custom_roles ?? 10,
+        storageOptions,
+        storageDriver: context.org.dashboard_layout?.storageDriver || storageOptions.defaultDriver
       }
     };
     req.effectivePermissions = computeEffectivePermissions(permRows);

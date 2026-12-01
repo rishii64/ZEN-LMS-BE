@@ -51,6 +51,7 @@ Course.init(
     organization_id: { type: DataTypes.UUID, allowNull: false },
     category_id: { type: DataTypes.UUID },
     code: { type: DataTypes.STRING(64) },
+    short_code: { type: DataTypes.STRING(24) },
     title: { type: DataTypes.STRING(250), allowNull: false },
     slug: { type: DataTypes.STRING(250), allowNull: false },
     summary: { type: DataTypes.TEXT },

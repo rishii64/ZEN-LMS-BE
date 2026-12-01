@@ -10,6 +10,7 @@ platformRouter.use(requireAuth, requirePlatformAdmin);
 const createOrgSchema = z.object({
   name: z.string().min(2).max(200),
   slug: z.string().min(2).max(100).regex(/^[a-z0-9-]+$/),
+  parentOrganizationId: z.string().uuid().nullable().optional(),
   legalName: z.string().max(200).optional(),
   industry: z.string().max(100).optional(),
   organizationType: z.enum(['educational', 'corporate', 'government', 'nonprofit', 'training_institute', 'other']).default('corporate'),
@@ -42,6 +43,14 @@ const createPlanSchema = z.object({
   maxCourses: z.coerce.number().int().positive(),
   maxStorageBytes: z.coerce.number().int().positive(),
   maxCustomRoles: z.coerce.number().int().default(10),
+  storageOptions: z.object({
+    storageTier: z.string().optional(),
+    allowedDrivers: z.array(z.string()).optional(),
+    defaultDriver: z.string().optional(),
+    maxFileSizeMb: z.coerce.number().int().positive().optional(),
+    cdnEnabled: z.boolean().optional(),
+    encryption: z.string().optional()
+  }).optional(),
   features: z.array(z.object({
     moduleKey: z.string(),
     isEnabled: z.boolean().default(true),
@@ -53,10 +62,13 @@ platformRouter.get('/dashboard', PlatformController.getDashboard);
 platformRouter.get('/organizations', PlatformController.listOrganizations);
 platformRouter.post('/organizations', validate(createOrgSchema), PlatformController.createOrganization);
 platformRouter.get('/organizations/:id', PlatformController.getOrganization);
+platformRouter.patch('/organizations/:id', PlatformController.updateOrganization);
 platformRouter.patch('/organizations/:id/status', PlatformController.updateOrganizationStatus);
+platformRouter.put('/organizations/:id/modules', PlatformController.updateOrganizationModules);
 platformRouter.post('/organizations/:id/resend-invite', PlatformController.resendTenantInvite);
 platformRouter.get('/plans', PlatformController.listPlans);
 platformRouter.post('/plans', validate(createPlanSchema), PlatformController.createPlan);
+platformRouter.patch('/plans/:id', PlatformController.updatePlan);
 platformRouter.get('/audit-logs', PlatformController.listAuditLogs);
 platformRouter.get('/announcements', PlatformController.listAnnouncements);
 platformRouter.post('/announcements', PlatformController.createAnnouncement);
