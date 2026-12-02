@@ -6,6 +6,8 @@ import {
   OrganizationMembership,
   User,
   Department,
+  Location,
+  GroupMembership,
   CompletionRecord,
   LearningSession,
   Attendance,
@@ -14,6 +16,11 @@ import {
 import { BadRequestError, NotFoundError } from '../utils/errors.js';
 import { parsePagination, paginatedResponse } from '../utils/pagination.js';
 import { auditFromReq } from '../services/audit.service.js';
+import { NotificationService } from '../services/notification.service.js';
+
+function isPastDate(d) {
+  return Boolean(d && new Date(d).getTime() < Date.now());
+}
 
 export class EnrollmentController {
   static async listEnrollments(req, res, next) {
@@ -21,6 +28,7 @@ export class EnrollmentController {
       const pg = parsePagination(req.query);
       const scope = req.permissionScope;
       const courseId = req.query.courseId || null;
+      const offeringId = req.query.offeringId || null;
       const statusFilter = req.query.status || null;
       const mine = req.query.mine === 'true';
 
@@ -35,16 +43,22 @@ export class EnrollmentController {
         }
 
         if (courseId) whereClause.course_id = courseId;
+        if (offeringId) whereClause.offering_id = offeringId;
         if (statusFilter) whereClause.status = statusFilter;
 
         const { count, rows } = await Enrollment.findAndCountAll({
           where: whereClause,
           include: [
             { model: Course, as: 'course', attributes: ['id', 'title', 'delivery_mode', 'estimated_minutes'] },
+            { model: CourseOffering, as: 'offering', attributes: ['id', 'cohort_name', 'delivery_mode'], required: false },
             {
               model: OrganizationMembership,
               as: 'membership',
-              include: [{ model: User, as: 'user', attributes: ['full_name', 'email'] }]
+              include: [
+                { model: User, as: 'user', attributes: ['full_name', 'email'] },
+                { model: Department, as: 'department', attributes: ['name'], required: false },
+                { model: Location, as: 'location', attributes: ['name'], required: false }
+              ]
             },
             { model: CompletionRecord, as: 'completion', required: false }
           ],
@@ -54,18 +68,27 @@ export class EnrollmentController {
           transaction: t
         });
 
-        const formatted = rows.map((e) => ({
-          ...e.toJSON(),
-          course_title: e.course?.title,
-          delivery_mode: e.course?.delivery_mode,
-          estimated_minutes: e.course?.estimated_minutes,
-          learner_name: e.membership?.user?.full_name,
-          learner_email: e.membership?.user?.email,
-          completion_percent: e.completion?.completion_percent || 0,
-          completed_units: e.completion?.completed_units || 0,
-          total_required_units: e.completion?.total_required_units || 0,
-          assessment_passed: e.completion?.assessment_passed
-        }));
+        const formatted = rows.map((e) => {
+          const isExpired =
+            e.status === 'expired' ||
+            (Boolean(e.due_date) && isPastDate(e.due_date) && e.status !== 'completed');
+          return {
+            ...e.toJSON(),
+            is_expired: isExpired,
+            course_title: e.course?.title,
+            cohort_name: e.offering?.cohort_name || null,
+            delivery_mode: e.offering?.delivery_mode || e.course?.delivery_mode,
+            estimated_minutes: e.course?.estimated_minutes,
+            learner_name: e.membership?.user?.full_name,
+            learner_email: e.membership?.user?.email,
+            department_name: e.membership?.department?.name || null,
+            location_name: e.membership?.location?.name || null,
+            completion_percent: e.completion?.completion_percent || 0,
+            completed_units: e.completion?.completed_units || 0,
+            total_required_units: e.completion?.total_required_units || 0,
+            assessment_passed: e.completion?.assessment_passed
+          };
+        });
 
         return paginatedResponse(formatted, count, pg);
       });
@@ -76,28 +99,165 @@ export class EnrollmentController {
     }
   }
 
+  static async listOfferings(req, res, next) {
+    try {
+      const courseId = req.query.courseId || null;
+      const rows = await withTenantContext(req.organizationId, async (t) => {
+        const whereClause = { organization_id: req.organizationId };
+        if (courseId) whereClause.course_id = courseId;
+
+        const offerings = await CourseOffering.findAll({
+          where: whereClause,
+          include: [
+            { model: Course, as: 'course', attributes: ['id', 'title', 'code', 'delivery_mode'] },
+            {
+              model: OrganizationMembership,
+              as: 'instructor',
+              required: false,
+              include: [{ model: User, as: 'user', attributes: ['full_name', 'email'] }]
+            }
+          ],
+          order: [['created_at', 'DESC']],
+          transaction: t
+        });
+
+        const offeringIds = offerings.map((o) => o.id);
+        const enrRows = offeringIds.length
+          ? await Enrollment.findAll({
+              where: {
+                organization_id: req.organizationId,
+                offering_id: { [Op.in]: offeringIds },
+                status: { [Op.in]: ['active', 'completed', 'waitlisted', 'pending_approval'] }
+              },
+              attributes: ['offering_id', 'status'],
+              transaction: t
+            })
+          : [];
+
+        const statsMap = new Map();
+        for (const r of enrRows) {
+          const cur = statsMap.get(r.offering_id) || { active: 0, waitlisted: 0, pending: 0 };
+          if (r.status === 'active' || r.status === 'completed') cur.active += 1;
+          else if (r.status === 'waitlisted') cur.waitlisted += 1;
+          else if (r.status === 'pending_approval') cur.pending += 1;
+          statsMap.set(r.offering_id, cur);
+        }
+
+        return offerings.map((o) => {
+          const st = statsMap.get(o.id) || { active: 0, waitlisted: 0, pending: 0 };
+          const isExpired = !o.is_active || isPastDate(o.due_date) || isPastDate(o.ends_at);
+          return {
+            ...o.toJSON(),
+            is_expired: isExpired,
+            course_title: o.course?.title || null,
+            instructor_name: o.instructor?.user?.full_name || null,
+            active_count: st.active,
+            waitlisted_count: st.waitlisted,
+            pending_count: st.pending
+          };
+        });
+      });
+
+      return res.status(200).json({ data: rows });
+    } catch (err) {
+      next(err);
+    }
+  }
+
   static async createOffering(req, res, next) {
     try {
       const b = req.body;
       const row = await withTenantContext(req.organizationId, async (t) => {
-        return CourseOffering.create(
+        const course = await Course.findOne({
+          where: { id: b.courseId, organization_id: req.organizationId },
+          attributes: ['id', 'title'],
+          transaction: t
+        });
+        if (!course) throw new NotFoundError('Course');
+
+        const offering = await CourseOffering.create(
           {
             organization_id: req.organizationId,
             course_id: b.courseId,
             cohort_name: b.cohortName,
             delivery_mode: b.deliveryMode || 'self_paced',
             instructor_membership_id: b.instructorMembershipId || null,
-            capacity: b.capacity || null,
+            capacity: b.capacity ? Number(b.capacity) : null,
             waitlist_enabled: b.waitlistEnabled !== false,
             requires_approval: Boolean(b.requiresApproval),
             starts_at: b.startsAt || null,
             ends_at: b.endsAt || null,
-            due_date: b.dueDate || null
+            due_date: b.dueDate || null,
+            is_active: b.isActive !== false
           },
           { transaction: t }
         );
+
+        await NotificationService.notifyCourseAudience({
+          organizationId: req.organizationId,
+          courseId: b.courseId,
+          extraMembershipIds: [b.instructorMembershipId, req.membership.id],
+          extraUserIds: [req.user.id],
+          includeAdmins: true,
+          title: `New Cohort: ${offering.cohort_name}`,
+          body: `A new ${offering.delivery_mode.replace('_', ' ')} cohort was created for ${course.title}.`,
+          actionUrl: `/courses/${b.courseId}`,
+          metadata: { type: 'cohort_created', offeringId: offering.id, courseId: b.courseId },
+          transaction: t
+        });
+
+        return offering;
       });
+      await auditFromReq(req, 'offerings.created', 'course_offering', row.id, { cohortName: row.cohort_name });
       return res.status(201).json({ data: row });
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  static async updateOffering(req, res, next) {
+    try {
+      const b = req.body;
+      const updated = await withTenantContext(req.organizationId, async (t) => {
+        const offering = await CourseOffering.findOne({
+          where: { id: req.params.offeringId, organization_id: req.organizationId },
+          transaction: t
+        });
+        if (!offering) throw new NotFoundError('Course Offering');
+
+        const updates = {};
+        if (b.cohortName !== undefined) updates.cohort_name = b.cohortName;
+        if (b.deliveryMode !== undefined) updates.delivery_mode = b.deliveryMode;
+        if (b.instructorMembershipId !== undefined) updates.instructor_membership_id = b.instructorMembershipId || null;
+        if (b.capacity !== undefined) updates.capacity = b.capacity ? Number(b.capacity) : null;
+        if (b.waitlistEnabled !== undefined) updates.waitlist_enabled = Boolean(b.waitlistEnabled);
+        if (b.requiresApproval !== undefined) updates.requires_approval = Boolean(b.requiresApproval);
+        if (b.startsAt !== undefined) updates.starts_at = b.startsAt || null;
+        if (b.endsAt !== undefined) updates.ends_at = b.endsAt || null;
+        if (b.dueDate !== undefined) updates.due_date = b.dueDate || null;
+        if (b.isActive !== undefined) updates.is_active = Boolean(b.isActive);
+
+        await offering.update(updates, { transaction: t });
+        return offering;
+      });
+
+      return res.status(200).json({ data: updated });
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  static async deleteOffering(req, res, next) {
+    try {
+      await withTenantContext(req.organizationId, async (t) => {
+        const offering = await CourseOffering.findOne({
+          where: { id: req.params.offeringId, organization_id: req.organizationId },
+          transaction: t
+        });
+        if (!offering) throw new NotFoundError('Course Offering');
+        await offering.destroy({ transaction: t });
+      });
+      return res.status(200).json({ success: true, message: 'Course offering deleted' });
     } catch (err) {
       next(err);
     }
@@ -120,10 +280,17 @@ export class EnrollmentController {
             transaction: t
           });
           if (!offering) throw new NotFoundError('Course Offering');
+          if (!offering.is_active || isPastDate(offering.due_date) || isPastDate(offering.ends_at)) {
+            throw new BadRequestError('This cohort has expired or passed its due date and no longer accepts enrollments.');
+          }
+        }
+
+        if (b.dueDate && isPastDate(b.dueDate)) {
+          throw new BadRequestError('Enrollment due date cannot be in the past.');
         }
 
         let targets = b.membershipIds ? [...b.membershipIds] : [];
-        let source = targets.length > 1 ? 'admin' : 'self';
+        let source = targets.length > 0 ? 'admin' : 'self';
 
         if (b.departmentId) {
           source = 'department';
@@ -139,12 +306,86 @@ export class EnrollmentController {
           targets.push(...mems.map((m) => m.id));
         }
 
-        targets = [...new Set(targets)];
-        if (targets.length === 0) targets = [req.membership.id];
+        if (b.groupId) {
+          source = 'group';
+          const gmRows = await GroupMembership.findAll({
+            where: {
+              organization_id: req.organizationId,
+              group_id: b.groupId
+            },
+            attributes: ['membership_id'],
+            transaction: t
+          });
+          const gmIds = gmRows.map((r) => r.membership_id);
+          if (gmIds.length) {
+            const activeMems = await OrganizationMembership.findAll({
+              where: { organization_id: req.organizationId, id: { [Op.in]: gmIds }, status: 'active' },
+              attributes: ['id'],
+              transaction: t
+            });
+            targets.push(...activeMems.map((m) => m.id));
+          }
+        }
 
-        const isSelfOnly = !req.body.membershipIds?.length && !req.body.departmentId;
+        if (b.locationId) {
+          source = 'location';
+          const locMems = await OrganizationMembership.findAll({
+            where: {
+              organization_id: req.organizationId,
+              primary_location_id: b.locationId,
+              status: 'active'
+            },
+            attributes: ['id'],
+            transaction: t
+          });
+          targets.push(...locMems.map((m) => m.id));
+        }
+
+        targets = [...new Set(targets)];
+        const isBulkTarget = Boolean(b.membershipIds?.length || b.departmentId || b.groupId || b.locationId);
+        if (!isBulkTarget && targets.length === 0) targets = [req.membership.id];
+        if (isBulkTarget && targets.length === 0) {
+          throw new BadRequestError('No active members found matching the selected assignment target.');
+        }
+
+        const isSelfOnly = !isBulkTarget;
         const inserted = [];
         for (const mId of targets) {
+          const expiredPrior = await Enrollment.findOne({
+            where: {
+              organization_id: req.organizationId,
+              course_id: b.courseId,
+              membership_id: mId,
+              ...(b.offeringId ? { offering_id: b.offeringId } : {}),
+              [Op.or]: [
+                { status: 'expired' },
+                {
+                  due_date: { [Op.lt]: new Date() },
+                  status: { [Op.notIn]: ['completed', 'rejected'] }
+                }
+              ]
+            },
+            transaction: t
+          });
+          if (expiredPrior) {
+            throw new BadRequestError('Enrollment has passed its due date or expired and cannot be re-enrolled.');
+          }
+
+          const existingActive = await Enrollment.findOne({
+            where: {
+              organization_id: req.organizationId,
+              course_id: b.courseId,
+              offering_id: b.offeringId || null,
+              membership_id: mId,
+              status: { [Op.notIn]: ['dropped', 'rejected'] }
+            },
+            transaction: t
+          });
+          if (existingActive) {
+            inserted.push(existingActive);
+            continue;
+          }
+
           if (
             Array.isArray(course.prerequisite_course_ids) &&
             course.prerequisite_course_ids.length > 0 &&
@@ -176,11 +417,15 @@ export class EnrollmentController {
           let status = 'active';
           let waitlistPos = null;
 
-          if (offering?.requires_approval && mId === req.membership.id && !req.membership.is_org_admin) {
+          if (offering?.requires_approval && isSelfOnly && mId === req.membership.id && !req.membership.is_org_admin) {
             status = 'pending_approval';
           } else if (offering?.capacity) {
             const activeCount = await Enrollment.count({
-              where: { organization_id: req.organizationId, offering_id: offering.id, status: 'active' },
+              where: {
+                organization_id: req.organizationId,
+                offering_id: offering.id,
+                status: { [Op.in]: ['active', 'completed'] }
+              },
               transaction: t
             });
             if (activeCount >= offering.capacity) {
@@ -196,26 +441,22 @@ export class EnrollmentController {
             }
           }
 
-          const [enr] = await Enrollment.findOrCreate({
-            where: {
-              organization_id: req.organizationId,
-              course_id: b.courseId,
-              membership_id: mId
-            },
-            defaults: {
+          const enr = await Enrollment.create(
+            {
               organization_id: req.organizationId,
               course_id: b.courseId,
               offering_id: b.offeringId || null,
               membership_id: mId,
               assigned_by_membership_id: req.membership.id,
               assignment_source: source,
-              is_mandatory: Boolean(b.isMandatory),
+              is_mandatory: Boolean(b.isMandatory || course.is_mandatory),
               status,
               waitlist_position: waitlistPos,
-              due_date: b.dueDate || offering?.due_date || null
+              due_date: b.dueDate || offering?.due_date || null,
+              last_activity_at: new Date()
             },
-            transaction: t
-          });
+            { transaction: t }
+          );
 
           await CompletionRecord.findOrCreate({
             where: { organization_id: req.organizationId, enrollment_id: enr.id },
@@ -229,6 +470,46 @@ export class EnrollmentController {
           });
 
           inserted.push(enr);
+
+          const notifTitle =
+            status === 'waitlisted'
+              ? `Waitlisted: ${course.title}`
+              : status === 'pending_approval'
+              ? `Enrollment Pending Approval: ${course.title}`
+              : `New Enrollment: ${course.title}`;
+          const notifBody =
+            status === 'waitlisted'
+              ? `You are #${waitlistPos} on the waitlist for ${offering?.cohort_name || course.title}.`
+              : status === 'pending_approval'
+              ? `Your enrollment request for ${course.title} was submitted for approval.`
+              : `You have been enrolled in ${course.title}${offering ? ` (${offering.cohort_name})` : ''}.`;
+
+          await NotificationService.notifyMemberships({
+            organizationId: req.organizationId,
+            membershipIds: [mId],
+            title: notifTitle,
+            body: notifBody,
+            actionUrl: `/courses/${b.courseId}`,
+            metadata: { type: 'enrollment_created', enrollmentId: enr.id, courseId: b.courseId, status },
+            transaction: t
+          });
+
+          if (status === 'pending_approval') {
+            const admins = await OrganizationMembership.findAll({
+              where: { organization_id: req.organizationId, is_org_admin: true, status: 'active' },
+              attributes: ['user_id'],
+              transaction: t
+            });
+            await NotificationService.notifyUsers({
+              organizationId: req.organizationId,
+              userIds: admins.map((a) => a.user_id),
+              title: `Approval Needed: ${course.title}`,
+              body: `A learner requested enrollment in ${offering?.cohort_name || course.title}.`,
+              actionUrl: '/enrollments',
+              metadata: { type: 'enrollment_pending_approval', enrollmentId: enr.id, courseId: b.courseId },
+              transaction: t
+            });
+          }
         }
 
         return inserted;
@@ -241,19 +522,497 @@ export class EnrollmentController {
     }
   }
 
-  static async dropEnrollment(req, res, next) {
+  static async updateEnrollment(req, res, next) {
     try {
-      await withTenantContext(req.organizationId, async (t) => {
+      const b = req.body;
+      const updated = await withTenantContext(req.organizationId, async (t) => {
         const enr = await Enrollment.findOne({
           where: { id: req.params.id, organization_id: req.organizationId },
           transaction: t
         });
         if (!enr) throw new NotFoundError('Enrollment');
-        await enr.update({ status: 'dropped' }, { transaction: t });
+
+        const updates = {};
+        if (b.isMandatory !== undefined) updates.is_mandatory = Boolean(b.isMandatory);
+        if (b.dueDate !== undefined) updates.due_date = b.dueDate || null;
+        if (b.offeringId !== undefined) updates.offering_id = b.offeringId || null;
+        if (b.status !== undefined) {
+          updates.status = b.status;
+          if (b.status !== 'waitlisted') updates.waitlist_position = null;
+        }
+
+        await enr.update(updates, { transaction: t });
+        return enr;
       });
 
-      await auditFromReq(req, 'enrollments.dropped', 'enrollment', req.params.id);
-      return res.status(200).json({ success: true, message: 'Enrollment dropped' });
+      await auditFromReq(req, 'enrollments.updated', 'enrollment', updated.id);
+      return res.status(200).json({ data: updated });
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  static async approveEnrollment(req, res, next) {
+    try {
+      const updated = await withTenantContext(req.organizationId, async (t) => {
+        const enr = await Enrollment.findOne({
+          where: { id: req.params.id, organization_id: req.organizationId },
+          include: [{ model: Course, as: 'course', attributes: ['id', 'title'] }],
+          transaction: t
+        });
+        if (!enr) throw new NotFoundError('Enrollment');
+        if (enr.status === 'expired' || (enr.due_date && isPastDate(enr.due_date))) {
+          throw new BadRequestError('Cannot approve an expired or past-due enrollment.');
+        }
+
+        let nextStatus = 'active';
+        let waitlistPos = null;
+
+        if (enr.offering_id) {
+          const offering = await CourseOffering.findOne({
+            where: { id: enr.offering_id, organization_id: req.organizationId },
+            transaction: t
+          });
+          if (offering && (!offering.is_active || isPastDate(offering.due_date) || isPastDate(offering.ends_at))) {
+            throw new BadRequestError('This cohort has expired or passed its due date.');
+          }
+          if (offering?.capacity) {
+            const activeCount = await Enrollment.count({
+              where: {
+                organization_id: req.organizationId,
+                offering_id: offering.id,
+                status: { [Op.in]: ['active', 'completed'] }
+              },
+              transaction: t
+            });
+            if (activeCount >= offering.capacity) {
+              if (!offering.waitlist_enabled) {
+                throw new BadRequestError('Course offering capacity reached');
+              }
+              nextStatus = 'waitlisted';
+              const wlCount = await Enrollment.count({
+                where: { organization_id: req.organizationId, offering_id: offering.id, status: 'waitlisted' },
+                transaction: t
+              });
+              waitlistPos = wlCount + 1;
+            }
+          }
+        }
+
+        await enr.update(
+          {
+            status: nextStatus,
+            waitlist_position: waitlistPos,
+            approved_at: new Date(),
+            approved_by_membership_id: req.membership.id
+          },
+          { transaction: t }
+        );
+
+        await NotificationService.notifyMemberships({
+          organizationId: req.organizationId,
+          membershipIds: [enr.membership_id],
+          title: `Enrollment ${nextStatus === 'waitlisted' ? 'Waitlisted' : 'Approved'}`,
+          body: `Your enrollment in ${enr.course?.title || 'the course'} is now ${nextStatus.replace('_', ' ')}.`,
+          actionUrl: `/courses/${enr.course_id}`,
+          metadata: { type: 'enrollment_approved', enrollmentId: enr.id, status: nextStatus },
+          transaction: t
+        });
+
+        return enr;
+      });
+
+      await auditFromReq(req, 'enrollments.approved', 'enrollment', updated.id, { status: updated.status });
+      return res.status(200).json({ data: updated });
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  static async rejectEnrollment(req, res, next) {
+    try {
+      const updated = await withTenantContext(req.organizationId, async (t) => {
+        const enr = await Enrollment.findOne({
+          where: { id: req.params.id, organization_id: req.organizationId },
+          transaction: t
+        });
+        if (!enr) throw new NotFoundError('Enrollment');
+        await enr.update({ status: 'rejected', waitlist_position: null }, { transaction: t });
+        return enr;
+      });
+      await auditFromReq(req, 'enrollments.rejected', 'enrollment', updated.id);
+      return res.status(200).json({ data: updated });
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  static async dropEnrollment(req, res, next) {
+    try {
+      const promoted = await withTenantContext(req.organizationId, async (t) => {
+        const enr = await Enrollment.findOne({
+          where: { id: req.params.id, organization_id: req.organizationId },
+          transaction: t
+        });
+        if (!enr) throw new NotFoundError('Enrollment');
+
+        const wasActive = enr.status === 'active' || enr.status === 'completed';
+        await enr.update({ status: 'dropped', waitlist_position: null }, { transaction: t });
+
+        let promotedRow = null;
+        if (enr.offering_id && wasActive) {
+          const offering = await CourseOffering.findOne({
+            where: { id: enr.offering_id, organization_id: req.organizationId },
+            transaction: t
+          });
+          if (offering) {
+            const activeCount = await Enrollment.count({
+              where: {
+                organization_id: req.organizationId,
+                offering_id: offering.id,
+                status: { [Op.in]: ['active', 'completed'] }
+              },
+              transaction: t
+            });
+            if (!offering.capacity || activeCount < offering.capacity) {
+              const nextWaitlisted = await Enrollment.findOne({
+                where: {
+                  organization_id: req.organizationId,
+                  offering_id: offering.id,
+                  status: 'waitlisted'
+                },
+                order: [
+                  ['waitlist_position', 'ASC'],
+                  ['created_at', 'ASC']
+                ],
+                transaction: t
+              });
+              if (nextWaitlisted) {
+                await nextWaitlisted.update(
+                  { status: 'active', waitlist_position: null, approved_at: new Date() },
+                  { transaction: t }
+                );
+                promotedRow = nextWaitlisted;
+
+                const remainingWl = await Enrollment.findAll({
+                  where: {
+                    organization_id: req.organizationId,
+                    offering_id: offering.id,
+                    status: 'waitlisted'
+                  },
+                  order: [
+                    ['waitlist_position', 'ASC'],
+                    ['created_at', 'ASC']
+                  ],
+                  transaction: t
+                });
+                let pos = 1;
+                for (const r of remainingWl) {
+                  await r.update({ waitlist_position: pos++ }, { transaction: t });
+                }
+
+                await NotificationService.notifyMemberships({
+                  organizationId: req.organizationId,
+                  membershipIds: [nextWaitlisted.membership_id],
+                  title: 'Promoted from Waitlist',
+                  body: `A seat opened up in ${offering.cohort_name}. Your enrollment is now active.`,
+                  actionUrl: `/courses/${offering.course_id}`,
+                  metadata: { type: 'enrollment_promoted', enrollmentId: nextWaitlisted.id, offeringId: offering.id },
+                  transaction: t
+                });
+              }
+            }
+          }
+        }
+        return promotedRow;
+      });
+
+      await auditFromReq(req, 'enrollments.dropped', 'enrollment', req.params.id, { promotedEnrollmentId: promoted?.id || null });
+      return res.status(200).json({ success: true, message: 'Enrollment dropped', promotedEnrollmentId: promoted?.id || null });
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  // Live / Classroom Training Sessions & Attendance
+  static async listSessions(req, res, next) {
+    try {
+      const courseId = req.query.courseId || null;
+      const offeringId = req.query.offeringId || null;
+      const rows = await withTenantContext(req.organizationId, async (t) => {
+        const whereClause = { organization_id: req.organizationId };
+        if (courseId) whereClause.course_id = courseId;
+        if (offeringId) whereClause.offering_id = offeringId;
+
+        const sessions = await LearningSession.findAll({
+          where: whereClause,
+          include: [
+            { model: Course, as: 'course', attributes: ['id', 'title'] },
+            { model: CourseOffering, as: 'offering', attributes: ['id', 'cohort_name'], required: false },
+            {
+              model: OrganizationMembership,
+              as: 'instructor',
+              required: false,
+              include: [{ model: User, as: 'user', attributes: ['full_name'] }]
+            }
+          ],
+          order: [['starts_at', 'ASC']],
+          transaction: t
+        });
+
+        const sessionIds = sessions.map((s) => s.id);
+        const attRows = sessionIds.length
+          ? await Attendance.findAll({
+              where: { organization_id: req.organizationId, session_id: { [Op.in]: sessionIds } },
+              attributes: ['session_id', 'status'],
+              transaction: t
+            })
+          : [];
+        const attCountMap = new Map();
+        for (const a of attRows) {
+          const cur = attCountMap.get(a.session_id) || { total: 0, present: 0 };
+          cur.total += 1;
+          if (a.status === 'present' || a.status === 'late') cur.present += 1;
+          attCountMap.set(a.session_id, cur);
+        }
+
+        return sessions.map((s) => {
+          const cnt = attCountMap.get(s.id) || { total: 0, present: 0 };
+          return {
+            ...s.toJSON(),
+            is_expired: s.status === 'cancelled' || isPastDate(s.ends_at),
+            course_title: s.course?.title || null,
+            cohort_name: s.offering?.cohort_name || null,
+            instructor_name: s.instructor?.user?.full_name || null,
+            attendance_recorded: cnt.total,
+            attendance_present: cnt.present
+          };
+        });
+      });
+
+      return res.status(200).json({ data: rows });
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  static async createSession(req, res, next) {
+    try {
+      const b = req.body;
+      if (new Date(b.endsAt).getTime() <= new Date(b.startsAt).getTime()) {
+        throw new BadRequestError('Session end time must be after start time.');
+      }
+      const row = await withTenantContext(req.organizationId, async (t) => {
+        const course = await Course.findOne({
+          where: { id: b.courseId, organization_id: req.organizationId },
+          transaction: t
+        });
+        if (!course) throw new NotFoundError('Course');
+
+        const session = await LearningSession.create(
+          {
+            organization_id: req.organizationId,
+            course_id: b.courseId,
+            offering_id: b.offeringId || null,
+            instructor_membership_id: b.instructorMembershipId || req.membership.id,
+            title: b.title,
+            description: b.description || null,
+            session_type: b.sessionType || 'virtual_live',
+            meeting_url: b.meetingUrl || null,
+            location_name: b.locationName || null,
+            starts_at: b.startsAt,
+            ends_at: b.endsAt,
+            status: 'scheduled'
+          },
+          { transaction: t }
+        );
+
+        await NotificationService.notifyCourseAudience({
+          organizationId: req.organizationId,
+          courseId: b.courseId,
+          offeringId: b.offeringId || null,
+          extraMembershipIds: [session.instructor_membership_id, req.membership.id],
+          extraUserIds: [req.user.id],
+          includeAdmins: true,
+          title: `New Live Class: ${session.title}`,
+          body: `Scheduled ${session.session_type.replace('_', ' ')} session for ${course.title}.`,
+          actionUrl: '/enrollments',
+          metadata: { type: 'live_session_created', sessionId: session.id, courseId: b.courseId },
+          transaction: t
+        });
+
+        return session;
+      });
+      await auditFromReq(req, 'sessions.created', 'learning_session', row.id, { title: row.title });
+      return res.status(201).json({ data: row });
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  static async updateSession(req, res, next) {
+    try {
+      const b = req.body;
+      const updated = await withTenantContext(req.organizationId, async (t) => {
+        const session = await LearningSession.findOne({
+          where: { id: req.params.sessionId, organization_id: req.organizationId },
+          transaction: t
+        });
+        if (!session) throw new NotFoundError('Learning Session');
+
+        const updates = {};
+        if (b.title !== undefined) updates.title = b.title;
+        if (b.description !== undefined) updates.description = b.description;
+        if (b.sessionType !== undefined) updates.session_type = b.sessionType;
+        if (b.meetingUrl !== undefined) updates.meeting_url = b.meetingUrl;
+        if (b.locationName !== undefined) updates.location_name = b.locationName;
+        if (b.startsAt !== undefined) updates.starts_at = b.startsAt;
+        if (b.endsAt !== undefined) updates.ends_at = b.endsAt;
+        if (b.status !== undefined) updates.status = b.status;
+        if (b.rescheduledReason !== undefined) updates.rescheduled_reason = b.rescheduledReason;
+        await session.update(updates, { transaction: t });
+        return session;
+      });
+      return res.status(200).json({ data: updated });
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  static async deleteSession(req, res, next) {
+    try {
+      await withTenantContext(req.organizationId, async (t) => {
+        const session = await LearningSession.findOne({
+          where: { id: req.params.sessionId, organization_id: req.organizationId },
+          transaction: t
+        });
+        if (!session) throw new NotFoundError('Learning Session');
+        await session.destroy({ transaction: t });
+      });
+      return res.status(200).json({ success: true, message: 'Session deleted' });
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  static async getSessionAttendance(req, res, next) {
+    try {
+      const data = await withTenantContext(req.organizationId, async (t) => {
+        const session = await LearningSession.findOne({
+          where: { id: req.params.sessionId, organization_id: req.organizationId },
+          include: [{ model: Course, as: 'course', attributes: ['id', 'title'] }],
+          transaction: t
+        });
+        if (!session) throw new NotFoundError('Learning Session');
+
+        const enrWhere = {
+          organization_id: req.organizationId,
+          course_id: session.course_id,
+          status: { [Op.in]: ['active', 'completed'] }
+        };
+        if (session.offering_id) enrWhere.offering_id = session.offering_id;
+
+        const enrollments = await Enrollment.findAll({
+          where: enrWhere,
+          include: [
+            {
+              model: OrganizationMembership,
+              as: 'membership',
+              include: [{ model: User, as: 'user', attributes: ['full_name', 'email'] }]
+            }
+          ],
+          transaction: t
+        });
+
+        const existingAttendance = await Attendance.findAll({
+          where: { organization_id: req.organizationId, session_id: session.id },
+          transaction: t
+        });
+        const attMap = new Map(existingAttendance.map((a) => [a.membership_id, a]));
+
+        const roster = enrollments.map((e) => {
+          const att = attMap.get(e.membership_id);
+          return {
+            membership_id: e.membership_id,
+            learner_name: e.membership?.user?.full_name || 'Learner',
+            learner_email: e.membership?.user?.email || '',
+            status: att?.status || 'unmarked',
+            check_in_at: att?.check_in_at || null,
+            notes: att?.notes || ''
+          };
+        });
+
+        return { session, roster };
+      });
+
+      return res.status(200).json({ data });
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  static async recordAttendance(req, res, next) {
+    try {
+      const records = Array.isArray(req.body.records)
+        ? req.body.records
+        : req.body.membershipId
+        ? [{ membershipId: req.body.membershipId, status: req.body.status, notes: req.body.notes }]
+        : [];
+      if (records.length === 0) {
+        throw new BadRequestError('Provide attendance records to save');
+      }
+
+      const saved = await withTenantContext(req.organizationId, async (t) => {
+        const session = await LearningSession.findOne({
+          where: { id: req.params.sessionId, organization_id: req.organizationId },
+          transaction: t
+        });
+        if (!session) throw new NotFoundError('Learning Session');
+
+        const results = [];
+        for (const r of records) {
+          if (!r.status || r.status === 'unmarked') continue;
+          const existing = await Attendance.findOne({
+            where: {
+              organization_id: req.organizationId,
+              session_id: session.id,
+              membership_id: r.membershipId
+            },
+            transaction: t
+          });
+          const checkInAt = r.status === 'present' || r.status === 'late' ? new Date() : null;
+          if (existing) {
+            await existing.update(
+              {
+                status: r.status,
+                notes: r.notes || null,
+                check_in_at: existing.check_in_at || checkInAt,
+                recorded_by_membership_id: req.membership.id
+              },
+              { transaction: t }
+            );
+            results.push(existing);
+          } else {
+            const created = await Attendance.create(
+              {
+                organization_id: req.organizationId,
+                session_id: session.id,
+                membership_id: r.membershipId,
+                status: r.status,
+                notes: r.notes || null,
+                check_in_at: checkInAt,
+                recorded_by_membership_id: req.membership.id
+              },
+              { transaction: t }
+            );
+            results.push(created);
+          }
+        }
+        return results;
+      });
+
+      await auditFromReq(req, 'attendance.recorded', 'learning_session', req.params.sessionId, { count: saved.length });
+      return res.status(200).json({ success: true, data: saved });
     } catch (err) {
       next(err);
     }

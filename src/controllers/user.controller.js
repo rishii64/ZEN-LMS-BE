@@ -1,4 +1,5 @@
 import { Op } from 'sequelize';
+import XLSX from 'xlsx';
 import {
   User,
   OrganizationMembership,
@@ -10,7 +11,7 @@ import {
   withPlatformContext
 } from '../models/index.js';
 import { hashPassword, randomToken } from '../utils/crypto.js';
-import { NotFoundError, QuotaExceededError, BadRequestError } from '../utils/errors.js';
+import { BadRequestError, NotFoundError, QuotaExceededError } from '../utils/errors.js';
 import { parsePagination, paginatedResponse } from '../utils/pagination.js';
 import { auditFromReq } from '../services/audit.service.js';
 
@@ -53,6 +54,12 @@ export class UserController {
               where: Object.keys(userWhereClause).length > 0 ? userWhereClause : undefined
             },
             {
+              model: Department,
+              as: 'department',
+              attributes: ['id', 'name'],
+              required: false
+            },
+            {
               model: MembershipRole,
               as: 'membershipRoles',
               include: [{ model: Role, as: 'role' }]
@@ -80,7 +87,7 @@ export class UserController {
           full_name: m.user?.full_name,
           avatar_url: m.user?.avatar_url,
           last_login_at: m.user?.last_login_at,
-          department_name: null,
+          department_name: m.department?.name || null,
           roles: (m.membershipRoles || []).map((mr) => ({
             assignmentId: mr.id,
             roleId: mr.role_id,
@@ -141,23 +148,31 @@ export class UserController {
           transaction: t
         });
 
-        if (Array.isArray(b.roleIds)) {
-          for (const roleId of b.roleIds) {
-            await MembershipRole.findOrCreate({
-              where: {
-                organization_id: req.organizationId,
-                membership_id: membership.id,
-                role_id: roleId
-              },
-              defaults: {
-                organization_id: req.organizationId,
-                membership_id: membership.id,
-                role_id: roleId,
-                assigned_by: req.user.id
-              },
-              transaction: t
-            });
-          }
+        let roleIdsToAssign = Array.isArray(b.roleIds) ? [...new Set(b.roleIds.filter(Boolean))] : [];
+        if (roleIdsToAssign.length === 0 && !b.isOrgAdmin) {
+          const defaultLearner = await Role.findOne({
+            where: { organization_id: req.organizationId, slug: 'learner' },
+            attributes: ['id'],
+            transaction: t
+          });
+          if (defaultLearner) roleIdsToAssign = [defaultLearner.id];
+        }
+
+        for (const roleId of roleIdsToAssign) {
+          await MembershipRole.findOrCreate({
+            where: {
+              organization_id: req.organizationId,
+              membership_id: membership.id,
+              role_id: roleId
+            },
+            defaults: {
+              organization_id: req.organizationId,
+              membership_id: membership.id,
+              role_id: roleId,
+              assigned_by: req.user.id
+            },
+            transaction: t
+          });
         }
 
         return { user, membership };
@@ -215,6 +230,201 @@ export class UserController {
     }
   }
 
+  static async exportExcel(req, res, next) {
+    try {
+      const exportRows = await withTenantContext(req.organizationId, async (t) => {
+        const rows = await OrganizationMembership.findAll({
+          where: { organization_id: req.organizationId },
+          include: [
+            { model: User, as: 'user', attributes: ['email', 'full_name', 'phone'] },
+            { model: Department, as: 'department', attributes: ['name'], required: false },
+            {
+              model: MembershipRole,
+              as: 'membershipRoles',
+              include: [{ model: Role, as: 'role', attributes: ['name'] }]
+            }
+          ],
+          order: [['created_at', 'DESC']],
+          transaction: t
+        });
+
+        return rows.map((m) => {
+          const roleNames = [
+            ...(m.is_org_admin ? ['Tenant Admin'] : []),
+            ...(m.membershipRoles || []).map((mr) => mr.role?.name).filter(Boolean)
+          ];
+          return {
+            email: m.user?.email || '',
+            fullName: m.user?.full_name || '',
+            jobTitle: m.job_title || '',
+            role: roleNames.join(', '),
+            department: m.department?.name || '',
+            status: m.status || 'active'
+          };
+        });
+      });
+
+      const wb = XLSX.utils.book_new();
+      const ws = XLSX.utils.json_to_sheet(exportRows, {
+        header: ['email', 'fullName', 'jobTitle', 'role', 'department', 'status']
+      });
+      XLSX.utils.book_append_sheet(wb, ws, 'Users');
+      const buffer = XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' });
+
+      res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+      res.setHeader('Content-Disposition', 'attachment; filename="users_export.xlsx"');
+      return res.send(buffer);
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  static async bulkImport(req, res, next) {
+    try {
+      let rawRows = [];
+      if (req.file?.buffer) {
+        const wb = XLSX.read(req.file.buffer, { type: 'buffer' });
+        const firstSheet = wb.SheetNames[0];
+        if (firstSheet) {
+          rawRows = XLSX.utils.sheet_to_json(wb.Sheets[firstSheet], { defval: '' });
+        }
+      } else if (Array.isArray(req.body?.rows)) {
+        rawRows = req.body.rows;
+      }
+
+      const normalizedRows = rawRows
+        .map((orig) => {
+          const lower = {};
+          for (const [k, v] of Object.entries(orig || {})) {
+            lower[String(k).trim().toLowerCase().replace(/[\s_-]+/g, '')] = v;
+          }
+          return {
+            email: lower.email || lower.emailaddress || orig.email || '',
+            fullName: lower.fullname || lower.name || orig.fullName || '',
+            jobTitle: lower.jobtitle || lower.title || orig.jobTitle || '',
+            role: lower.role || lower.roles || lower.assignedroles || orig.role || '',
+            department: lower.department || lower.departmentname || orig.department || '',
+            departmentId: orig.departmentId || null,
+            roleIds: orig.roleIds,
+            isOrgAdmin: orig.isOrgAdmin
+          };
+        })
+        .filter((r) => String(r.email).trim() && String(r.fullName).trim());
+
+      if (normalizedRows.length === 0) {
+        throw new BadRequestError('Provide a valid Excel file (.xlsx/.xls) with email and fullName columns.');
+      }
+
+      const imported = await withPlatformContext(async (t) => {
+        const activeUsers = await OrganizationMembership.count({
+          where: { organization_id: req.organizationId, status: 'active' },
+          transaction: t
+        });
+        const maxUsers = req.entitlements?.limits?.maxUsers ?? 50;
+        if (activeUsers + normalizedRows.length > maxUsers) {
+          throw new QuotaExceededError(`Importing ${normalizedRows.length} user(s) would exceed max capacity (${maxUsers}).`);
+        }
+
+        const [orgRoles, orgDepts] = await Promise.all([
+          Role.findAll({ where: { organization_id: req.organizationId }, transaction: t }),
+          Department.findAll({ where: { organization_id: req.organizationId }, transaction: t })
+        ]);
+
+        const roleLookup = new Map();
+        let defaultLearnerRole = null;
+        for (const r of orgRoles) {
+          roleLookup.set(r.slug.toLowerCase(), r);
+          roleLookup.set(r.name.toLowerCase(), r);
+          if (r.slug === 'learner') defaultLearnerRole = r;
+        }
+        const deptLookup = new Map(orgDepts.map((d) => [d.name.toLowerCase(), d.id]));
+
+        const pwHash = await hashPassword('Temporary#2026!');
+        const created = [];
+
+        for (const r of normalizedRows) {
+          const email = String(r.email).toLowerCase().trim();
+          const fullName = String(r.fullName).trim();
+
+          const roleTokens = String(r.role || '')
+            .split(',')
+            .map((s) => s.trim().toLowerCase())
+            .filter(Boolean);
+          const isAdminRow =
+            Boolean(r.isOrgAdmin) ||
+            roleTokens.some((rt) => rt === 'tenant admin' || rt === 'tenant_admin');
+
+          const resolvedDeptId =
+            r.departmentId ||
+            (r.department ? deptLookup.get(String(r.department).trim().toLowerCase()) || null : null);
+
+          const [user] = await User.findOrCreate({
+            where: { email },
+            defaults: {
+              email,
+              full_name: fullName,
+              password_hash: pwHash,
+              email_verified_at: new Date(),
+              is_active: true
+            },
+            transaction: t
+          });
+
+          const [membership] = await OrganizationMembership.findOrCreate({
+            where: { organization_id: req.organizationId, user_id: user.id },
+            defaults: {
+              organization_id: req.organizationId,
+              user_id: user.id,
+              job_title: r.jobTitle ? String(r.jobTitle).trim() : null,
+              primary_department_id: resolvedDeptId,
+              is_org_admin: isAdminRow,
+              status: 'active'
+            },
+            transaction: t
+          });
+
+          let rowRoleIds = Array.isArray(r.roleIds) ? [...r.roleIds] : [];
+          if (rowRoleIds.length === 0 && roleTokens.length > 0) {
+            for (const rt of roleTokens) {
+              if (rt === 'tenant admin' || rt === 'tenant_admin') continue;
+              const matched = roleLookup.get(rt);
+              if (matched) rowRoleIds.push(matched.id);
+            }
+          }
+          if (rowRoleIds.length === 0 && !isAdminRow && defaultLearnerRole) {
+            rowRoleIds.push(defaultLearnerRole.id);
+          }
+
+          for (const roleId of [...new Set(rowRoleIds)]) {
+            await MembershipRole.findOrCreate({
+              where: {
+                organization_id: req.organizationId,
+                membership_id: membership.id,
+                role_id: roleId
+              },
+              defaults: {
+                organization_id: req.organizationId,
+                membership_id: membership.id,
+                role_id: roleId,
+                assigned_by: req.user.id
+              },
+              transaction: t
+            });
+          }
+
+          created.push({ email, fullName, membershipId: membership.id });
+        }
+
+        return created;
+      });
+
+      await auditFromReq(req, 'users.bulk_imported', 'organization', req.organizationId, { count: imported.length });
+      return res.status(201).json({ success: true, importedCount: imported.length, data: imported });
+    } catch (err) {
+      next(err);
+    }
+  }
+
   static async getUser(req, res, next) {
     try {
       const membership = await withTenantContext(req.organizationId, async (t) => {
@@ -222,6 +432,12 @@ export class UserController {
           where: { id: req.params.id, organization_id: req.organizationId },
           include: [
             { model: User, as: 'user' },
+            {
+              model: Department,
+              as: 'department',
+              attributes: ['id', 'name'],
+              required: false
+            },
             {
               model: MembershipRole,
               as: 'membershipRoles',
@@ -332,6 +548,32 @@ export class UserController {
 
       await auditFromReq(req, 'users.deactivated', 'membership', req.params.id);
       return res.status(200).json({ success: true });
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  static async deleteUser(req, res, next) {
+    try {
+      const removed = await withTenantContext(req.organizationId, async (t) => {
+        const mem = await OrganizationMembership.findOne({
+          where: { id: req.params.id, organization_id: req.organizationId },
+          transaction: t
+        });
+        if (!mem) throw new NotFoundError('User membership');
+        if (mem.id === req.membership.id) {
+          throw new BadRequestError('You cannot remove your own active membership');
+        }
+        await MembershipRole.destroy({
+          where: { organization_id: req.organizationId, membership_id: mem.id },
+          transaction: t
+        });
+        await mem.destroy({ transaction: t });
+        return mem;
+      });
+
+      await auditFromReq(req, 'users.removed', 'membership', removed.id);
+      return res.status(200).json({ success: true, message: 'User removed from organization' });
     } catch (err) {
       next(err);
     }

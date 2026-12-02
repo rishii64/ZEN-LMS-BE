@@ -29,6 +29,7 @@ const roleSchema = z.object({
 
 rolesRouter.get('/', requirePermission('roles', 'view'), RoleController.listRoles);
 rolesRouter.post('/', requirePermission('roles', 'create'), validate(roleSchema), RoleController.createRole);
+rolesRouter.post('/assign', requirePermission('roles', 'manage'), RoleController.assignRole);
 rolesRouter.get('/:id', requirePermission('roles', 'view'), RoleController.getRole);
 rolesRouter.patch('/:id', requirePermission('roles', 'edit'), RoleController.updateRole);
 rolesRouter.delete('/:id', requirePermission('roles', 'delete'), RoleController.deleteRole);

@@ -1,7 +1,10 @@
 import crypto from 'node:crypto';
+import { Op } from 'sequelize';
 import {
   Enrollment,
   Course,
+  CourseVersion,
+  Module,
   OrganizationMembership,
   User,
   Lesson,
@@ -14,6 +17,7 @@ import {
   withTenantContext
 } from '../models/index.js';
 import { NotFoundError } from '../utils/errors.js';
+import { NotificationService } from './notification.service.js';
 
 export class ProgressService {
   /**
@@ -39,11 +43,39 @@ export class ProgressService {
 
       if (!enr) throw new NotFoundError('Enrollment');
 
-      const requiredLessons = await Lesson.findAll({
-        where: { organization_id: organizationId, course_id: enr.course_id, is_required: true },
+      const currentVersion = await CourseVersion.findOne({
+        where: { organization_id: organizationId, course_id: enr.course_id, is_current: true },
         transaction: t
       });
-      const totalRequired = requiredLessons.length;
+
+      const moduleWhere = {
+        organization_id: organizationId,
+        course_id: enr.course_id
+      };
+      if (currentVersion) {
+        moduleWhere[Op.or] = [{ course_version_id: currentVersion.id }, { course_version_id: null }];
+      }
+      const activeModules = await Module.findAll({
+        where: moduleWhere,
+        attributes: ['id'],
+        transaction: t
+      });
+      const activeModuleIds = activeModules.map((m) => m.id);
+
+      const allActiveLessons = activeModuleIds.length
+        ? await Lesson.findAll({
+            where: {
+              organization_id: organizationId,
+              course_id: enr.course_id,
+              module_id: { [Op.in]: activeModuleIds }
+            },
+            transaction: t
+          })
+        : [];
+
+      const requiredLessons = allActiveLessons.filter((l) => l.is_required !== false);
+      const targetLessons = requiredLessons.length > 0 ? requiredLessons : allActiveLessons;
+      const totalRequired = targetLessons.length;
 
       const completedProgress = await LearningProgress.findAll({
         where: {
@@ -54,8 +86,8 @@ export class ProgressService {
         transaction: t
       });
 
-      const requiredLessonIds = new Set(requiredLessons.map((l) => l.id));
-      const completedRequired = completedProgress.filter((p) => requiredLessonIds.has(p.lesson_id)).length;
+      const targetLessonIds = new Set(targetLessons.map((l) => l.id));
+      const completedRequired = completedProgress.filter((p) => targetLessonIds.has(p.lesson_id)).length;
 
       const allProgress = await LearningProgress.findAll({
         where: { organization_id: organizationId, enrollment_id: enrollmentId },
@@ -63,7 +95,7 @@ export class ProgressService {
       });
       const totalSeconds = allProgress.reduce((sum, p) => sum + (p.time_spent_seconds || 0), 0);
 
-      const pct = totalRequired > 0 ? Math.round((completedRequired / totalRequired) * 10000) / 100 : 100;
+      const pct = totalRequired > 0 ? Math.round((completedRequired / totalRequired) * 10000) / 100 : 0;
 
       // Check assessment attempts
       const attempts = await AssessmentAttempt.findAll({
@@ -74,7 +106,7 @@ export class ProgressService {
 
       const completionPolicy = enr.course?.completion_policy || {};
       const requireAssessmentPass = Boolean(completionPolicy.require_assessment_pass);
-      const unitsDone = totalRequired === 0 || completedRequired >= totalRequired;
+      const unitsDone = totalRequired > 0 && completedRequired >= totalRequired;
       const isCompleted = unitsDone && (!requireAssessmentPass || assessmentPassed === true);
 
       const existingCr = await CompletionRecord.findOne({
@@ -153,7 +185,7 @@ export class ProgressService {
             const certNum = `CERT-${Date.now().toString(36).toUpperCase()}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
             const verifyCode = crypto.randomBytes(12).toString('hex');
 
-            await Certificate.create(
+            const cert = await Certificate.create(
               {
                 organization_id: organizationId,
                 template_id: tpl?.id || null,
@@ -168,11 +200,55 @@ export class ProgressService {
               },
               { transaction: t }
             );
+
+            await NotificationService.notifyMemberships({
+              organizationId,
+              membershipIds: [enr.membership_id],
+              title: `Certificate Issued: ${enr.course?.title || 'Course'}`,
+              body: `Congratulations! Certificate ${certNum} has been issued to your profile.`,
+              actionUrl: '/certificates',
+              metadata: { type: 'certificate_issued', certificateId: cert.id, courseId: enr.course_id },
+              transaction: t
+            });
           }
         }
+      } else if (!isCompleted && enr.status === 'completed') {
+        await enr.update(
+          {
+            status: 'active',
+            completed_at: null,
+            last_activity_at: new Date()
+          },
+          { transaction: t }
+        );
       }
 
       return record;
+    };
+
+    if (transaction) {
+      return runner(transaction);
+    }
+    return withTenantContext(organizationId, runner);
+  }
+
+  static async recalculateCourseEnrollments(organizationId, courseId, transaction = null) {
+    const runner = async (t) => {
+      const enrollments = await Enrollment.findAll({
+        where: {
+          organization_id: organizationId,
+          course_id: courseId,
+          status: { [Op.in]: ['active', 'completed'] }
+        },
+        attributes: ['id'],
+        transaction: t
+      });
+
+      const results = [];
+      for (const enr of enrollments) {
+        results.push(await this.recalculateEnrollmentCompletion(organizationId, enr.id, t));
+      }
+      return results;
     };
 
     if (transaction) {

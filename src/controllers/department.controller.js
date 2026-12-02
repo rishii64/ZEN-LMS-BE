@@ -162,19 +162,70 @@ export class DepartmentController {
     }
   }
 
-  static async deleteDepartment(req, res, next) {
+  /**
+   * Shared helper to remove a tenant-scoped hierarchy record by primary key.
+   */
+  static async deleteHierarchyEntity(req, res, next, { Model, label, entityType, auditEvent }) {
     try {
-      await withTenantContext(req.organizationId, async (t) => {
-        await Department.destroy({
+      const deletedCount = await withTenantContext(req.organizationId, async (t) => {
+        return Model.destroy({
           where: { id: req.params.id, organization_id: req.organizationId },
           transaction: t
         });
       });
-      await auditFromReq(req, 'org_structure.department_deleted', 'department', req.params.id);
+      if (!deletedCount) {
+        throw new NotFoundError(label);
+      }
+      await auditFromReq(req, auditEvent, entityType, req.params.id);
       return res.status(200).json({ success: true });
     } catch (err) {
       next(err);
     }
+  }
+
+  static async deleteDepartment(req, res, next) {
+    return DepartmentController.deleteHierarchyEntity(req, res, next, {
+      Model: Department,
+      label: 'Department',
+      entityType: 'department',
+      auditEvent: 'org_structure.department_deleted'
+    });
+  }
+
+  static async deleteOrgUnit(req, res, next) {
+    return DepartmentController.deleteHierarchyEntity(req, res, next, {
+      Model: OrgUnit,
+      label: 'Org Unit',
+      entityType: 'org_unit',
+      auditEvent: 'org_structure.unit_deleted'
+    });
+  }
+
+  static async deleteLocation(req, res, next) {
+    return DepartmentController.deleteHierarchyEntity(req, res, next, {
+      Model: Location,
+      label: 'Location',
+      entityType: 'location',
+      auditEvent: 'org_structure.location_deleted'
+    });
+  }
+
+  static async deleteTeam(req, res, next) {
+    return DepartmentController.deleteHierarchyEntity(req, res, next, {
+      Model: Team,
+      label: 'Team',
+      entityType: 'team',
+      auditEvent: 'org_structure.team_deleted'
+    });
+  }
+
+  static async deleteGroup(req, res, next) {
+    return DepartmentController.deleteHierarchyEntity(req, res, next, {
+      Model: Group,
+      label: 'Group',
+      entityType: 'group',
+      auditEvent: 'org_structure.group_deleted'
+    });
   }
 
   static async createOrgUnit(req, res, next) {

@@ -15,6 +15,7 @@ import {
 import { BadRequestError, NotFoundError } from '../utils/errors.js';
 import { ProgressService } from '../services/progress.service.js';
 import { auditFromReq } from '../services/audit.service.js';
+import { NotificationService } from '../services/notification.service.js';
 
 export class AssessmentController {
   static async listAssessments(req, res, next) {
@@ -48,7 +49,7 @@ export class AssessmentController {
     try {
       const b = req.body;
       const row = await withTenantContext(req.organizationId, async (t) => {
-        return Assessment.create(
+        const created = await Assessment.create(
           {
             organization_id: req.organizationId,
             course_id: b.courseId,
@@ -66,6 +67,27 @@ export class AssessmentController {
           },
           { transaction: t }
         );
+
+        const course = await Course.findOne({
+          where: { id: b.courseId, organization_id: req.organizationId },
+          attributes: ['title'],
+          transaction: t
+        });
+
+        await NotificationService.notifyCourseAudience({
+          organizationId: req.organizationId,
+          courseId: b.courseId,
+          extraMembershipIds: [req.membership.id],
+          extraUserIds: [req.user.id],
+          includeAdmins: true,
+          title: `New Assessment: ${created.title}`,
+          body: `A new ${created.assessment_type.replace('_', ' ')} is available for ${course?.title || 'your course'}.`,
+          actionUrl: '/assessments',
+          metadata: { type: 'assessment_created', assessmentId: created.id, courseId: b.courseId },
+          transaction: t
+        });
+
+        return created;
       });
 
       await auditFromReq(req, 'assessment.created', 'assessment', row.id, { title: row.title });

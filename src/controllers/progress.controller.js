@@ -1,7 +1,10 @@
+import { Op } from 'sequelize';
 import {
   LearningProgress,
   LearningEvent,
   CompletionRecord,
+  CourseVersion,
+  Module,
   Lesson,
   Enrollment,
   withTenantContext
@@ -20,21 +23,44 @@ export class ProgressController {
         });
         if (!enr) throw new NotFoundError('Enrollment');
 
-        const lessons = await Lesson.findAll({
-          where: { organization_id: req.organizationId, course_id: enr.course_id },
-          order: [['sort_order', 'ASC']],
+        const currentVersion = await CourseVersion.findOne({
+          where: { organization_id: req.organizationId, course_id: enr.course_id, is_current: true },
           transaction: t
         });
+        const moduleWhere = { organization_id: req.organizationId, course_id: enr.course_id };
+        if (currentVersion) {
+          moduleWhere[Op.or] = [{ course_version_id: currentVersion.id }, { course_version_id: null }];
+        }
+        const activeModules = await Module.findAll({
+          where: moduleWhere,
+          attributes: ['id'],
+          transaction: t
+        });
+        const activeModuleIds = activeModules.map((m) => m.id);
+
+        const lessons = activeModuleIds.length
+          ? await Lesson.findAll({
+              where: {
+                organization_id: req.organizationId,
+                course_id: enr.course_id,
+                module_id: { [Op.in]: activeModuleIds }
+              },
+              order: [['sort_order', 'ASC']],
+              transaction: t
+            })
+          : [];
 
         const progressRecords = await LearningProgress.findAll({
           where: { organization_id: req.organizationId, enrollment_id: req.params.enrollmentId },
           transaction: t
         });
 
-        const completion = await CompletionRecord.findOne({
-          where: { organization_id: req.organizationId, enrollment_id: req.params.enrollmentId },
-          transaction: t
-        });
+        const completion = await ProgressService.recalculateEnrollmentCompletion(
+          req.organizationId,
+          req.params.enrollmentId,
+          t
+        );
+        await enr.reload({ transaction: t });
 
         const lessonsWithProgress = lessons.map((l) => {
           const lp = progressRecords.find((p) => p.lesson_id === l.id);
@@ -114,6 +140,11 @@ export class ProgressController {
 
         await lp.update(updates, { transaction: t });
 
+        await Enrollment.update(
+          { last_activity_at: new Date() },
+          { where: { id: b.enrollmentId, organization_id: req.organizationId }, transaction: t }
+        );
+
         // Recalculate completion
         const completion = await ProgressService.recalculateEnrollmentCompletion(req.organizationId, b.enrollmentId, t);
         return { progress: lp, completion };
@@ -186,6 +217,11 @@ export class ProgressController {
           }
           await lp.update(updates, { transaction: t });
         }
+
+        await Enrollment.update(
+          { last_activity_at: new Date() },
+          { where: { id: b.enrollmentId, organization_id: req.organizationId }, transaction: t }
+        );
 
         // Recalculate completion
         const completion = await ProgressService.recalculateEnrollmentCompletion(req.organizationId, b.enrollmentId, t);

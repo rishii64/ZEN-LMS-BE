@@ -15,6 +15,7 @@ import { BadRequestError, NotFoundError, QuotaExceededError } from '../utils/err
 import { parsePagination, paginatedResponse } from '../utils/pagination.js';
 import { auditFromReq } from '../services/audit.service.js';
 import { createShortLink } from '../services/shortLink.service.js';
+import { ProgressService } from '../services/progress.service.js';
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -835,6 +836,7 @@ export class CourseController {
           { title: target.title },
           { where: { organization_id: req.organizationId, id: req.params.id }, transaction: t }
         );
+        await ProgressService.recalculateCourseEnrollments(req.organizationId, req.params.id, t);
         return target;
       });
 
@@ -1021,6 +1023,7 @@ export class CourseController {
           transaction: t
         });
         await mod.destroy({ transaction: t });
+        await ProgressService.recalculateCourseEnrollments(req.organizationId, req.params.id, t);
         return mod;
       });
       await auditFromReq(req, 'courses.module_deleted', 'module', deleted.id, { courseId: req.params.id, title: deleted.title });
@@ -1043,7 +1046,7 @@ export class CourseController {
 
         const translations = buildLessonTranslations({}, b.translations, b.altText);
 
-        return Lesson.create(
+        const created = await Lesson.create(
           {
             organization_id: req.organizationId,
             course_id: req.params.id,
@@ -1063,6 +1066,8 @@ export class CourseController {
           },
           { transaction: t }
         );
+        await ProgressService.recalculateCourseEnrollments(req.organizationId, req.params.id, t);
+        return created;
       });
 
       return res.status(201).json({ data: lesson });
@@ -1088,7 +1093,16 @@ export class CourseController {
           await ensureAssetUsableInCourse(req.organizationId, b.captionAssetId, req.params.id, t);
         }
 
+        if (b.moduleId && b.moduleId !== lesson.module_id) {
+          const targetMod = await Module.findOne({
+            where: { id: b.moduleId, course_id: req.params.id, organization_id: req.organizationId },
+            transaction: t
+          });
+          if (!targetMod) throw new NotFoundError('Module');
+        }
+
         const updates = {};
+        if (b.moduleId) updates.module_id = b.moduleId;
         if (b.title) updates.title = b.title;
         if (b.contentType) updates.content_type = b.contentType;
         if (b.bodyMarkdown !== undefined) updates.body_markdown = b.bodyMarkdown;
@@ -1100,11 +1114,12 @@ export class CourseController {
         if (b.translations !== undefined || b.altText !== undefined) {
           updates.translations = buildLessonTranslations(lesson.translations, b.translations, b.altText);
         }
-        if (b.durationMinutes !== undefined) updates.duration_minutes = b.durationMinutes;
-        if (b.isRequired !== undefined) updates.is_required = b.isRequired;
-        if (b.sortOrder !== undefined) updates.sort_order = b.sortOrder;
+        if (b.durationMinutes !== undefined) updates.duration_minutes = Number(b.durationMinutes) || 15;
+        if (b.isRequired !== undefined) updates.is_required = Boolean(b.isRequired);
+        if (b.sortOrder !== undefined) updates.sort_order = Number(b.sortOrder);
 
         await lesson.update(updates, { transaction: t });
+        await ProgressService.recalculateCourseEnrollments(req.organizationId, req.params.id, t);
         return lesson;
       });
 
@@ -1121,6 +1136,7 @@ export class CourseController {
           where: { id: req.params.lessonId, organization_id: req.organizationId, course_id: req.params.id },
           transaction: t
         });
+        await ProgressService.recalculateCourseEnrollments(req.organizationId, req.params.id, t);
       });
       return res.status(200).json({ success: true });
     } catch (err) {

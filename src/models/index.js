@@ -159,6 +159,8 @@ Team.belongsTo(Department, { foreignKey: 'department_id', as: 'department' });
 
 OrganizationMembership.belongsTo(Department, { foreignKey: 'primary_department_id', as: 'department' });
 Department.hasMany(OrganizationMembership, { foreignKey: 'primary_department_id', as: 'members' });
+OrganizationMembership.belongsTo(Location, { foreignKey: 'primary_location_id', as: 'location' });
+Location.hasMany(OrganizationMembership, { foreignKey: 'primary_location_id', as: 'members' });
 
 // Courses & Content
 Organization.hasMany(Course, { foreignKey: 'organization_id', as: 'courses' });
@@ -189,6 +191,16 @@ LearningPathItem.belongsTo(Course, { foreignKey: 'course_id', as: 'course' });
 
 Course.hasMany(CourseOffering, { foreignKey: 'course_id', as: 'offerings' });
 CourseOffering.belongsTo(Course, { foreignKey: 'course_id', as: 'course' });
+CourseOffering.hasMany(Enrollment, { foreignKey: 'offering_id', as: 'enrollments' });
+CourseOffering.belongsTo(OrganizationMembership, { foreignKey: 'instructor_membership_id', as: 'instructor' });
+
+Course.hasMany(LearningSession, { foreignKey: 'course_id', as: 'sessions' });
+LearningSession.belongsTo(Course, { foreignKey: 'course_id', as: 'course' });
+LearningSession.belongsTo(CourseOffering, { foreignKey: 'offering_id', as: 'offering' });
+LearningSession.belongsTo(OrganizationMembership, { foreignKey: 'instructor_membership_id', as: 'instructor' });
+LearningSession.hasMany(Attendance, { foreignKey: 'session_id', as: 'attendances' });
+Attendance.belongsTo(LearningSession, { foreignKey: 'session_id', as: 'session' });
+Attendance.belongsTo(OrganizationMembership, { foreignKey: 'membership_id', as: 'membership' });
 
 // Assessments
 Course.hasMany(Assessment, { foreignKey: 'course_id', as: 'assessments' });

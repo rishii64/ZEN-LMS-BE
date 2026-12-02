@@ -4,6 +4,7 @@ import {
   RolePermission,
   Permission,
   MembershipRole,
+  OrganizationMembership,
   withTenantContext,
   withPlatformContext
 } from '../models/index.js';
@@ -32,21 +33,34 @@ export class RoleController {
   static async listRoles(req, res, next) {
     try {
       const roles = await withTenantContext(req.organizationId, async (t) => {
-        const records = await Role.findAll({
-          where: { organization_id: req.organizationId },
-          include: [
-            {
-              model: RolePermission,
-              as: 'rolePermissions',
-              include: [{ model: Permission, as: 'permission' }]
-            }
-          ],
-          order: [['name', 'ASC']],
-          transaction: t
-        });
+        const [records, mrRows] = await Promise.all([
+          Role.findAll({
+            where: { organization_id: req.organizationId },
+            include: [
+              {
+                model: RolePermission,
+                as: 'rolePermissions',
+                include: [{ model: Permission, as: 'permission' }]
+              }
+            ],
+            order: [['name', 'ASC']],
+            transaction: t
+          }),
+          MembershipRole.findAll({
+            where: { organization_id: req.organizationId },
+            attributes: ['role_id'],
+            transaction: t
+          })
+        ]);
+
+        const countMap = new Map();
+        for (const mr of mrRows) {
+          countMap.set(mr.role_id, (countMap.get(mr.role_id) || 0) + 1);
+        }
 
         const formatted = records.map((role) => ({
           ...role.toJSON(),
+          assigned_users_count: countMap.get(role.id) || 0,
           permissions: (role.rolePermissions || []).map((rp) => ({
             role_id: rp.role_id,
             scope: rp.scope,
@@ -222,6 +236,65 @@ export class RoleController {
 
       await auditFromReq(req, 'rbac.role_deleted', 'role', req.params.id);
       return res.status(200).json({ success: true });
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  static async assignRole(req, res, next) {
+    try {
+      const { membershipId, roleId, scopeEntityType, scopeEntityId } = req.body;
+      if (!membershipId || !roleId) {
+        throw new BadRequestError('membershipId and roleId are required');
+      }
+
+      const assigned = await withTenantContext(req.organizationId, async (t) => {
+        const [mem, role] = await Promise.all([
+          OrganizationMembership.findOne({
+            where: { id: membershipId, organization_id: req.organizationId },
+            transaction: t
+          }),
+          Role.findOne({
+            where: { id: roleId, organization_id: req.organizationId },
+            transaction: t
+          })
+        ]);
+        if (!mem) throw new NotFoundError('User membership');
+        if (!role) throw new NotFoundError('Role');
+
+        const [mr, created] = await MembershipRole.findOrCreate({
+          where: {
+            organization_id: req.organizationId,
+            membership_id: membershipId,
+            role_id: roleId
+          },
+          defaults: {
+            organization_id: req.organizationId,
+            membership_id: membershipId,
+            role_id: roleId,
+            scope_entity_type: scopeEntityType || null,
+            scope_entity_id: scopeEntityId || null,
+            assigned_by: req.user.id
+          },
+          transaction: t
+        });
+
+        if (!created && (scopeEntityType !== undefined || scopeEntityId !== undefined)) {
+          await mr.update(
+            {
+              scope_entity_type: scopeEntityType || null,
+              scope_entity_id: scopeEntityId || null,
+              assigned_by: req.user.id
+            },
+            { transaction: t }
+          );
+        }
+
+        return mr;
+      });
+
+      await auditFromReq(req, 'rbac.role_assigned', 'membership_role', assigned.id, { membershipId, roleId });
+      return res.status(200).json({ success: true, data: assigned });
     } catch (err) {
       next(err);
     }
