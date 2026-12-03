@@ -367,52 +367,53 @@ export class AuthController {
       let permissions = {};
       let roles = [];
       if (context.activeMembership) {
+        const roleData = await withTenantContext(context.activeMembership.organization_id, async (t) => {
+          const membershipRoles = await MembershipRole.findAll({
+            where: {
+              organization_id: context.activeMembership.organization_id,
+              membership_id: context.activeMembership.id
+            },
+            include: [
+              {
+                model: Role,
+                as: 'role',
+                where: { is_active: true },
+                include: [
+                  {
+                    model: RolePermission,
+                    as: 'rolePermissions',
+                    include: [{ model: Permission, as: 'permission' }]
+                  }
+                ]
+              }
+            ],
+            transaction: t
+          });
+
+          const rows = [];
+          const roleList = [];
+          for (const mr of membershipRoles) {
+            if (mr.role) {
+              roleList.push({ id: mr.role.id, name: mr.role.name, slug: mr.role.slug });
+            }
+            for (const rp of mr.role?.rolePermissions || []) {
+              rows.push({
+                module: rp.permission?.module,
+                action: rp.permission?.action,
+                scope: rp.scope,
+                allow: rp.allow,
+                scope_entity_type: mr.scope_entity_type,
+                scope_entity_id: mr.scope_entity_id
+              });
+            }
+          }
+          return { rows, roleList };
+        });
+
         if (context.activeMembership.is_org_admin) {
           permissions = { '*:*': { scope: 'organization', rank: 6 } };
-          roles = [{ name: 'Tenant Admin', slug: 'tenant_admin' }];
+          roles = [{ name: 'Tenant Admin', slug: 'tenant_admin' }, ...roleData.roleList];
         } else {
-          const roleData = await withTenantContext(context.activeMembership.organization_id, async (t) => {
-            const membershipRoles = await MembershipRole.findAll({
-              where: {
-                organization_id: context.activeMembership.organization_id,
-                membership_id: context.activeMembership.id
-              },
-              include: [
-                {
-                  model: Role,
-                  as: 'role',
-                  where: { is_active: true },
-                  include: [
-                    {
-                      model: RolePermission,
-                      as: 'rolePermissions',
-                      include: [{ model: Permission, as: 'permission' }]
-                    }
-                  ]
-                }
-              ],
-              transaction: t
-            });
-
-            const rows = [];
-            const roleList = [];
-            for (const mr of membershipRoles) {
-              if (mr.role) {
-                roleList.push({ id: mr.role.id, name: mr.role.name, slug: mr.role.slug });
-              }
-              for (const rp of mr.role?.rolePermissions || []) {
-                rows.push({
-                  module: rp.permission?.module,
-                  action: rp.permission?.action,
-                  scope: rp.scope,
-                  allow: rp.allow,
-                  scope_entity_type: mr.scope_entity_type,
-                  scope_entity_id: mr.scope_entity_id
-                });
-              }
-            }
-            return { rows, roleList };
-          });
           permissions = computeEffectivePermissions(roleData.rows);
           roles = roleData.roleList;
         }

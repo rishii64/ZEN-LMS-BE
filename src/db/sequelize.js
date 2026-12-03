@@ -72,6 +72,7 @@ export async function testConnection() {
     `);
     await sequelize.query('ALTER TABLE courses ADD COLUMN IF NOT EXISTS short_code VARCHAR(24);');
     await sequelize.query('CREATE UNIQUE INDEX IF NOT EXISTS idx_courses_short_code ON courses(short_code) WHERE short_code IS NOT NULL;');
+    await sequelize.query("ALTER TYPE attempt_status ADD VALUE IF NOT EXISTS 'timed_out';");
     logger.info('Sequelize PostgreSQL connection established successfully.');
     return true;
   } catch (err) {

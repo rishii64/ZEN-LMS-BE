@@ -79,3 +79,8 @@ export function emitUserNotification(userId, notification) {
   if (!io || !userId || !notification) return;
   io.to(`user:${userId}`).emit('notification:new', notification);
 }
+
+export function emitOrgEvent(organizationId, eventName, payload = {}) {
+  if (!io || !organizationId || !eventName) return;
+  io.to(`org:${organizationId}`).emit(eventName, payload);
+}

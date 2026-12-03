@@ -152,19 +152,30 @@ export async function resolveTenant(req, _res, next) {
       throw new ForbiddenError(`Organization is currently ${context.org.status}`, 'ORGANIZATION_INACTIVE');
     }
 
-    const permRows = await withTenantContext(orgId, async (client) => {
-      const { rows } = await client.query(
-        `SELECT p.module, p.action, rp.scope, rp.allow, mr.scope_entity_type, mr.scope_entity_id
-         FROM membership_roles mr
-         JOIN roles r ON r.id = mr.role_id AND r.organization_id = mr.organization_id
-         JOIN role_permissions rp ON rp.role_id = r.id
-         JOIN permissions p ON p.id = rp.permission_id
-         WHERE mr.organization_id = $1
-           AND mr.membership_id = $2
-           AND r.is_active = TRUE`,
-        [orgId, context.membership.id]
-      );
-      return rows;
+    const { permRows, roleRows } = await withTenantContext(orgId, async (client) => {
+      const [{ rows: perms }, { rows: roles }] = await Promise.all([
+        client.query(
+          `SELECT p.module, p.action, rp.scope, rp.allow, mr.scope_entity_type, mr.scope_entity_id
+           FROM membership_roles mr
+           JOIN roles r ON r.id = mr.role_id AND r.organization_id = mr.organization_id
+           JOIN role_permissions rp ON rp.role_id = r.id
+           JOIN permissions p ON p.id = rp.permission_id
+           WHERE mr.organization_id = $1
+             AND mr.membership_id = $2
+             AND r.is_active = TRUE`,
+          [orgId, context.membership.id]
+        ),
+        client.query(
+          `SELECT r.id, r.name, r.slug
+           FROM membership_roles mr
+           JOIN roles r ON r.id = mr.role_id AND r.organization_id = mr.organization_id
+           WHERE mr.organization_id = $1
+             AND mr.membership_id = $2
+             AND r.is_active = TRUE`,
+          [orgId, context.membership.id]
+        )
+      ]);
+      return { permRows: perms, roleRows: roles };
     });
 
     const modulesMap = {};
@@ -180,6 +191,7 @@ export async function resolveTenant(req, _res, next) {
     req.organization = context.org;
     req.organizationId = context.org.id;
     req.membership = context.membership;
+    req.roles = roleRows;
     req.subscription = sub;
     req.entitlements = {
       modules: modulesMap,

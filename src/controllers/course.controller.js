@@ -265,6 +265,11 @@ export class CourseController {
         }
 
         const completionPolicy = {
+          mode:
+            b.completionPolicy?.mode ||
+            (b.completionPolicy?.require_assessment_pass === true || b.completionPolicy?.require_all_required_lessons === false
+              ? 'custom'
+              : 'inherit'),
           require_all_required_lessons: b.completionPolicy?.require_all_required_lessons ?? true,
           require_assessment_pass: b.completionPolicy?.require_assessment_pass ?? false,
           licensing: {
@@ -482,6 +487,9 @@ export class CourseController {
           updates.completion_policy = {
             ...existingPolicy,
             ...(b.completionPolicy || {}),
+            ...(b.completionPolicy && !b.completionPolicy.mode
+              ? { mode: 'custom' }
+              : {}),
             licensing: {
               licenseType: b.licenseType ?? existingPolicy.licensing?.licenseType ?? 'proprietary',
               attribution: b.licenseAttribution !== undefined ? b.licenseAttribution : (existingPolicy.licensing?.attribution ?? null)
@@ -491,6 +499,9 @@ export class CourseController {
         }
 
         await course.update(updates, { transaction: t });
+        if (b.completionPolicy) {
+          await ProgressService.recalculateCourseEnrollments(req.organizationId, course.id, t);
+        }
         return course;
       });
 

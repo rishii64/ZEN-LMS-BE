@@ -205,9 +205,13 @@ Attendance.belongsTo(OrganizationMembership, { foreignKey: 'membership_id', as: 
 // Assessments
 Course.hasMany(Assessment, { foreignKey: 'course_id', as: 'assessments' });
 Assessment.belongsTo(Course, { foreignKey: 'course_id', as: 'course' });
+Assessment.belongsTo(Module, { foreignKey: 'module_id', as: 'module' });
+Assessment.belongsTo(Rubric, { foreignKey: 'rubric_id', as: 'rubric' });
+Rubric.hasMany(Assessment, { foreignKey: 'rubric_id', as: 'assessments' });
 
 Assessment.hasMany(Question, { foreignKey: 'assessment_id', as: 'questions' });
 Question.belongsTo(Assessment, { foreignKey: 'assessment_id', as: 'assessment' });
+Question.belongsTo(Category, { foreignKey: 'category_id', as: 'category' });
 
 Question.hasMany(QuestionOption, { foreignKey: 'question_id', as: 'options' });
 QuestionOption.belongsTo(Question, { foreignKey: 'question_id', as: 'question' });
@@ -219,9 +223,13 @@ AssessmentAttempt.belongsTo(OrganizationMembership, { foreignKey: 'membership_id
 
 AssessmentAttempt.hasMany(Answer, { foreignKey: 'attempt_id', as: 'answers' });
 Answer.belongsTo(AssessmentAttempt, { foreignKey: 'attempt_id', as: 'attempt' });
+Answer.belongsTo(Question, { foreignKey: 'question_id', as: 'question' });
+Answer.belongsTo(ContentAsset, { foreignKey: 'file_asset_id', as: 'fileAsset' });
 
 AssessmentAttempt.hasOne(Grade, { foreignKey: 'attempt_id', as: 'grade' });
 Grade.belongsTo(AssessmentAttempt, { foreignKey: 'attempt_id', as: 'attempt' });
+Grade.belongsTo(OrganizationMembership, { foreignKey: 'membership_id', as: 'membership' });
+Grade.belongsTo(Course, { foreignKey: 'course_id', as: 'course' });
 
 // Tracking & Credentials
 Enrollment.hasMany(LearningProgress, { foreignKey: 'enrollment_id', as: 'progress' });

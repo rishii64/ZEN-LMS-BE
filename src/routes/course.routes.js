@@ -27,6 +27,7 @@ const createCourseSchema = z.object({
   licenseAttribution: z.string().max(300).optional(),
   altText: z.string().max(300).optional(),
   completionPolicy: z.object({
+    mode: z.enum(['inherit', 'custom']).optional(),
     require_all_required_lessons: z.boolean().default(true),
     require_assessment_pass: z.boolean().default(false)
   }).optional()

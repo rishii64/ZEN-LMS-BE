@@ -3,7 +3,7 @@ import { z } from 'zod';
 import { EnrollmentController } from '../controllers/enrollment.controller.js';
 import { requireAuth } from '../middleware/auth.js';
 import { resolveTenant } from '../middleware/tenant.js';
-import { requirePermission } from '../middleware/rbac.js';
+import { requirePermission, requirePermissionOrInstructor } from '../middleware/rbac.js';
 import { validate } from '../middleware/validate.js';
 
 export const enrollmentsRouter = express.Router();
@@ -21,7 +21,7 @@ const enrollSchema = z.object({
 });
 
 enrollmentsRouter.get('/', requirePermission('enrollments', 'view'), EnrollmentController.listEnrollments);
-enrollmentsRouter.post('/', requirePermission('enrollments', 'create'), validate(enrollSchema), EnrollmentController.enroll);
+enrollmentsRouter.post('/', requirePermissionOrInstructor('enrollments', 'create'), validate(enrollSchema), EnrollmentController.enroll);
 
 // Cohorts / Course Offerings
 enrollmentsRouter.get('/offerings', requirePermission('enrollments', 'view'), EnrollmentController.listOfferings);

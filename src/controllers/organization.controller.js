@@ -12,6 +12,7 @@ import { BadRequestError, EntitlementError, NotFoundError } from '../utils/error
 import { randomToken } from '../utils/crypto.js';
 import { auditFromReq } from '../services/audit.service.js';
 import { saveUploadedAsset } from '../services/storage.service.js';
+import { ProgressService } from '../services/progress.service.js';
 
 export class OrganizationController {
   static async getCurrent(req, res, next) {
@@ -127,6 +128,17 @@ export class OrganizationController {
 
         if (Object.keys(settingUpdates).length > 0) {
           await settings.update(settingUpdates, { transaction: t });
+        }
+
+        if (b.completionPolicy) {
+          const orgCourses = await Course.findAll({
+            where: { organization_id: req.organizationId },
+            attributes: ['id'],
+            transaction: t
+          });
+          for (const c of orgCourses) {
+            await ProgressService.recalculateCourseEnrollments(req.organizationId, c.id, t);
+          }
         }
 
         return { ...org.toJSON(), settings: settings.toJSON() };

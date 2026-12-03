@@ -3,7 +3,7 @@ import { z } from 'zod';
 import { DepartmentController } from '../controllers/department.controller.js';
 import { requireAuth } from '../middleware/auth.js';
 import { resolveTenant } from '../middleware/tenant.js';
-import { requirePermission } from '../middleware/rbac.js';
+import { requirePermission, requirePermissionOrInstructor } from '../middleware/rbac.js';
 import { validate } from '../middleware/validate.js';
 
 export const departmentsRouter = express.Router();
@@ -31,7 +31,7 @@ departmentsRouter.delete('/groups/:id', requirePermission('departments', 'delete
 departmentsRouter.post('/groups/:id/members', requirePermission('departments', 'edit'), DepartmentController.addGroupMember);
 departmentsRouter.delete('/groups/:id/members/:membershipId', requirePermission('departments', 'edit'), DepartmentController.removeGroupMember);
 
-departmentsRouter.get('/hierarchy', requirePermission('departments', 'view'), DepartmentController.getHierarchy);
+departmentsRouter.get('/hierarchy', requirePermissionOrInstructor('departments', 'view'), DepartmentController.getHierarchy);
 departmentsRouter.get('/', requirePermission('departments', 'view'), DepartmentController.listDepartments);
 departmentsRouter.post('/', requirePermission('departments', 'create'), validate(deptSchema), DepartmentController.createDepartment);
 departmentsRouter.get('/:id', requirePermission('departments', 'view'), DepartmentController.getDepartment);

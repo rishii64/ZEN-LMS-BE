@@ -1,8 +1,10 @@
+import { Op } from 'sequelize';
 import {
   LearningPath,
   LearningPathItem,
   Course,
   Enrollment,
+  CompletionRecord,
   OrganizationMembership,
   withTenantContext
 } from '../models/index.js';
@@ -29,15 +31,75 @@ export class LearningPathController {
           transaction: t
         });
 
-        return records.map((p) => ({
-          ...p.toJSON(),
-          items: (p.items || []).map((i) => ({
-            ...i.toJSON(),
-            course_title: i.course?.title,
-            course_status: i.course?.status,
-            estimated_minutes: i.course?.estimated_minutes
-          }))
-        }));
+        const allCourseIds = [
+          ...new Set(records.flatMap((p) => (p.items || []).map((i) => i.course_id).filter(Boolean)))
+        ];
+
+        const myEnrollments = allCourseIds.length && req.membership?.id
+          ? await Enrollment.findAll({
+              where: {
+                organization_id: req.organizationId,
+                membership_id: req.membership.id,
+                course_id: { [Op.in]: allCourseIds },
+                status: { [Op.notIn]: ['dropped', 'rejected'] }
+              },
+              include: [{ model: CompletionRecord, as: 'completion', required: false }],
+              transaction: t
+            })
+          : [];
+
+        const enrByCourse = new Map();
+        for (const e of myEnrollments) {
+          if (!enrByCourse.has(e.course_id)) enrByCourse.set(e.course_id, e);
+        }
+
+        const nowMs = Date.now();
+        return records.map((p) => {
+          const items = (p.items || []).map((i) => {
+            const enr = enrByCourse.get(i.course_id);
+            const isCompleted = enr?.status === 'completed' || Boolean(enr?.completion?.is_course_completed);
+            const pct = enr
+              ? Number(enr.completion?.completion_percent ?? (isCompleted ? 100 : 0))
+              : 0;
+            const isOverdue = Boolean(enr && enr.status === 'active' && enr.due_date && new Date(enr.due_date).getTime() < nowMs);
+            return {
+              ...i.toJSON(),
+              course_title: i.course?.title,
+              course_status: i.course?.status,
+              estimated_minutes: i.course?.estimated_minutes,
+              my_enrollment_status: enr?.status || null,
+              my_completion_percent: pct,
+              my_assessment_passed: enr?.completion?.assessment_passed ?? null,
+              my_last_activity_at: enr?.last_activity_at || null,
+              my_due_date: enr?.due_date || null,
+              is_overdue: isOverdue
+            };
+          });
+
+          const requiredItems = items.filter((i) => i.is_required !== false);
+          const targetItems = requiredItems.length > 0 ? requiredItems : items;
+          const totalCourses = targetItems.length;
+          const enrolledCourses = targetItems.filter((i) => Boolean(i.my_enrollment_status)).length;
+          const completedCourses = targetItems.filter(
+            (i) => i.my_enrollment_status === 'completed' || i.my_completion_percent >= 100
+          ).length;
+          const overdueCourses = targetItems.filter((i) => i.is_overdue).length;
+          const sumPct = targetItems.reduce((acc, i) => acc + (Number(i.my_completion_percent) || 0), 0);
+          const completionPercent = totalCourses > 0 ? Math.round((sumPct / totalCourses) * 100) / 100 : 0;
+
+          return {
+            ...p.toJSON(),
+            items,
+            my_progress: {
+              total_courses: totalCourses,
+              enrolled_courses: enrolledCourses,
+              completed_courses: completedCourses,
+              overdue_courses: overdueCourses,
+              completion_percent: completionPercent,
+              is_completed: totalCourses > 0 && completedCourses >= totalCourses
+            }
+          };
+        });
       });
 
       return res.status(200).json({ data: paths });

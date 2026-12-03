@@ -78,3 +78,36 @@ export function requirePermission(module, action, options = {}) {
     return next();
   };
 }
+
+/**
+ * Checks if any assigned active role represents an Instructor / Trainer.
+ */
+export function hasInstructorRole(roles = []) {
+  return roles.some(
+    (r) => r.slug === 'instructor' || /\b(instructor|trainer)\b/i.test(`${r.slug || ''} ${r.name || ''}`)
+  );
+}
+
+/**
+ * Enforces that only members with an Instructor role can create assessments.
+ */
+export function requireInstructor(req, _res, next) {
+  if (!hasInstructorRole(req.roles || [])) {
+    return next(new ForbiddenError('Only instructors can create assessments.', 'INSTRUCTOR_REQUIRED'));
+  }
+  return next();
+}
+
+/**
+ * Allows either standard RBAC permission (or Tenant Admin) OR an active Instructor role (checked with courses:view + active subscription).
+ */
+export function requirePermissionOrInstructor(module, action, options = {}) {
+  const permMiddleware = requirePermission(module, action, options);
+  const instructorBaseline = requirePermission('courses', 'view', options);
+  return (req, res, next) => {
+    if (req.membership && req.organizationId && !req.membership.is_org_admin && hasInstructorRole(req.roles || [])) {
+      return instructorBaseline(req, res, next);
+    }
+    return permMiddleware(req, res, next);
+  };
+}

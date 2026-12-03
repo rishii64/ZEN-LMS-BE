@@ -13,7 +13,8 @@ import {
   Attendance,
   withTenantContext
 } from '../models/index.js';
-import { BadRequestError, NotFoundError } from '../utils/errors.js';
+import { BadRequestError, ForbiddenError, NotFoundError } from '../utils/errors.js';
+import { hasInstructorRole } from '../middleware/rbac.js';
 import { parsePagination, paginatedResponse } from '../utils/pagination.js';
 import { auditFromReq } from '../services/audit.service.js';
 import { NotificationService } from '../services/notification.service.js';
@@ -266,6 +267,14 @@ export class EnrollmentController {
   static async enroll(req, res, next) {
     try {
       const b = req.body;
+      const isAdminOrInstructor = Boolean(req.membership?.is_org_admin || hasInstructorRole(req.roles || []));
+      const isAdminAssignment = Boolean(
+        b.membershipIds?.length || b.departmentId || b.groupId || b.locationId || b.isMandatory || b.dueDate
+      );
+      if (isAdminAssignment && !isAdminOrInstructor) {
+        throw new ForbiddenError('Only tenant admins and instructors can assign learning.');
+      }
+
       const created = await withTenantContext(req.organizationId, async (t) => {
         const course = await Course.findOne({
           where: { organization_id: req.organizationId, id: b.courseId },

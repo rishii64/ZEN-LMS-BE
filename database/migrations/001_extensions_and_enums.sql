@@ -49,7 +49,7 @@ DO $$ BEGIN
 EXCEPTION WHEN duplicate_object THEN NULL; END $$;
 
 DO $$ BEGIN
-  CREATE TYPE attempt_status AS ENUM ('in_progress', 'submitted', 'grading', 'graded', 'resubmission_requested');
+  CREATE TYPE attempt_status AS ENUM ('in_progress', 'submitted', 'grading', 'graded', 'resubmission_requested', 'timed_out');
 EXCEPTION WHEN duplicate_object THEN NULL; END $$;
 
 DO $$ BEGIN

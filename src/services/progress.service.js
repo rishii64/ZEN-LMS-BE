@@ -12,12 +12,18 @@ import {
   AssessmentAttempt,
   CompletionRecord,
   OrganizationModule,
+  OrganizationSetting,
   Certificate,
   CertificateTemplate,
   withTenantContext
 } from '../models/index.js';
 import { NotFoundError } from '../utils/errors.js';
 import { NotificationService } from './notification.service.js';
+
+function cleanRecipientName(name) {
+  const cleaned = String(name || '').replace(/\s*\([^)]*\)\s*/g, ' ').replace(/\s+/g, ' ').trim();
+  return cleaned || String(name || '').trim() || 'Learner';
+}
 
 export class ProgressService {
   /**
@@ -104,9 +110,29 @@ export class ProgressService {
       });
       const assessmentPassed = attempts.length > 0 ? attempts.some((a) => a.passed === true) : null;
 
-      const completionPolicy = enr.course?.completion_policy || {};
-      const requireAssessmentPass = Boolean(completionPolicy.require_assessment_pass);
-      const unitsDone = totalRequired > 0 && completedRequired >= totalRequired;
+      const orgSetting = await OrganizationSetting.findOne({
+        where: { organization_id: organizationId },
+        transaction: t
+      });
+      const orgPolicy = orgSetting?.completion_policy || {};
+      const coursePolicy = enr.course?.completion_policy || {};
+      const hasCustomCourseRule =
+        coursePolicy.mode === 'custom' ||
+        (coursePolicy.mode !== 'inherit' &&
+          (coursePolicy.require_assessment_pass === true || coursePolicy.require_all_required_lessons === false));
+
+      const requireAssessmentPass = hasCustomCourseRule
+        ? Boolean(coursePolicy.require_assessment_pass)
+        : Boolean(orgPolicy.require_assessment_pass);
+      const requireAllRequiredLessons = hasCustomCourseRule
+        ? coursePolicy.require_all_required_lessons !== false
+        : orgPolicy.require_all_required_lessons !== false;
+
+      const unitsDone = requireAllRequiredLessons
+        ? totalRequired > 0 && completedRequired >= totalRequired
+        : requireAssessmentPass
+          ? true
+          : totalRequired === 0 || completedRequired > 0;
       const isCompleted = unitsDone && (!requireAssessmentPass || assessmentPassed === true);
 
       const existingCr = await CompletionRecord.findOne({
@@ -194,7 +220,7 @@ export class ProgressService {
                 enrollment_id: enrollmentId,
                 certificate_number: certNum,
                 verification_code: verifyCode,
-                recipient_name: enr.membership?.user?.full_name || 'Learner',
+                recipient_name: cleanRecipientName(enr.membership?.user?.full_name),
                 course_title: enr.course?.title || 'Course',
                 expires_at: expiresAt
               },

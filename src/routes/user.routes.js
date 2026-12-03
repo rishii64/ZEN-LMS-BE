@@ -4,7 +4,7 @@ import { z } from 'zod';
 import { UserController } from '../controllers/user.controller.js';
 import { requireAuth } from '../middleware/auth.js';
 import { resolveTenant } from '../middleware/tenant.js';
-import { requirePermission } from '../middleware/rbac.js';
+import { requirePermission, requirePermissionOrInstructor } from '../middleware/rbac.js';
 import { validate } from '../middleware/validate.js';
 
 export const usersRouter = express.Router();
@@ -34,7 +34,7 @@ const inviteUserSchema = z.object({
   isOrgAdmin: z.boolean().default(false)
 });
 
-usersRouter.get('/', requirePermission('users', 'view'), UserController.listUsers);
+usersRouter.get('/', requirePermissionOrInstructor('users', 'view'), UserController.listUsers);
 usersRouter.get('/export-excel', requirePermission('users', 'view'), UserController.exportExcel);
 usersRouter.post('/create', requirePermission('users', 'create'), validate(createUserSchema), UserController.createUser);
 usersRouter.post('/bulk-import', requirePermission('users', 'create'), upload.single('file'), UserController.bulkImport);

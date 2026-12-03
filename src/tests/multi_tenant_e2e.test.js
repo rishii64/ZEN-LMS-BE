@@ -247,11 +247,32 @@ describeWithDb('Multi-Tenant SaaS LMS End-to-End Integration & Security Isolatio
       .send({ action: 'publish' });
     expect(pubRes.body.data.status).toBe('published');
 
+    // Non-instructor admin cannot create assessments
+    const blockedAssess = await request(app)
+      .post('/api/v1/assessments')
+      .set('Authorization', `Bearer ${adminAToken}`)
+      .send({ courseId: courseAId, title: 'Blocked Check', passingScorePercent: 50 });
+    expect(blockedAssess.status).toBe(403);
+
+    // Assign Instructor role to adminA so assessment creation is authorized
+    const meA = await request(app).get('/api/v1/auth/me').set('Authorization', `Bearer ${adminAToken}`);
+    const adminAMemId = meA.body.activeContext.membership.id;
+    const instRoleRes = await request(app)
+      .post('/api/v1/roles')
+      .set('Authorization', `Bearer ${adminAToken}`)
+      .send({ name: 'Instructor', permissions: [] });
+    expect(instRoleRes.status).toBe(201);
+    await request(app)
+      .post('/api/v1/roles/assign')
+      .set('Authorization', `Bearer ${adminAToken}`)
+      .send({ membershipId: adminAMemId, roleId: instRoleRes.body.data.id });
+
     // Create assessment + question
     const aRes = await request(app)
       .post('/api/v1/assessments')
       .set('Authorization', `Bearer ${adminAToken}`)
       .send({ courseId: courseAId, title: 'Final Check', passingScorePercent: 50 });
+    expect(aRes.status).toBe(201);
     assessmentAId = aRes.body.data.id;
 
     const qRes = await request(app)
