@@ -1,12 +1,16 @@
 import { Op } from 'sequelize';
 import {
   Notification,
+  Organization,
   OrganizationMembership,
+  User,
   Enrollment,
   Course,
   withTenantContext
 } from '../models/index.js';
 import { emitUserNotification } from './socket.service.js';
+import { sendNotificationEmail } from './mail.service.js';
+import { logger } from '../config/logger.js';
 
 export class NotificationService {
   static async notifyUsers({
@@ -16,10 +20,14 @@ export class NotificationService {
     body,
     actionUrl = null,
     metadata = {},
+    sendEmail = false,
     transaction = null
   }) {
     const cleanIds = [...new Set((userIds || []).filter(Boolean))];
     if (cleanIds.length === 0) return [];
+
+    const channels = sendEmail ? ['in_app', 'email'] : ['in_app'];
+    const mergedMeta = { ...(metadata || {}), channels };
 
     const runner = async (t) => {
       const created = [];
@@ -32,22 +40,60 @@ export class NotificationService {
             title: String(title).slice(0, 220),
             body: String(body || title),
             action_url: actionUrl,
-            metadata
+            metadata: mergedMeta
           },
           { transaction: t }
         );
         created.push(row);
       }
-      return created;
+
+      let emailTargets = [];
+      let orgName = 'ZenLearn LMS';
+      if (sendEmail) {
+        const [users, org] = await Promise.all([
+          User.findAll({
+            where: { id: { [Op.in]: cleanIds }, is_active: true },
+            attributes: ['id', 'email', 'full_name'],
+            transaction: t
+          }),
+          organizationId
+            ? Organization.findByPk(organizationId, { attributes: ['name'], transaction: t })
+            : null
+        ]);
+        orgName = org?.name || orgName;
+        emailTargets = users.filter((u) => Boolean(u.email));
+      }
+
+      return { created, emailTargets, orgName };
     };
 
-    const rows = transaction ? await runner(transaction) : await withTenantContext(organizationId, runner);
+    const { created, emailTargets, orgName } = transaction
+      ? await runner(transaction)
+      : await withTenantContext(organizationId, runner);
+
     setImmediate(() => {
-      for (const row of rows) {
+      for (const row of created) {
         emitUserNotification(row.user_id, typeof row.toJSON === 'function' ? row.toJSON() : row);
       }
+      if (sendEmail && emailTargets.length > 0) {
+        Promise.allSettled(
+          emailTargets.map((u) =>
+            sendNotificationEmail({
+              to: u.email,
+              fullName: u.full_name,
+              organizationName: orgName,
+              title,
+              body,
+              actionUrl
+            })
+          )
+        ).catch((err) => {
+          logger.warn({ err: err.message }, 'Async email notification dispatch warning');
+        });
+      }
     });
-    return rows;
+
+    return created;
   }
 
   static async notifyMemberships({
@@ -58,6 +104,7 @@ export class NotificationService {
     body,
     actionUrl = null,
     metadata = {},
+    sendEmail = false,
     transaction = null
   }) {
     const cleanMems = [...new Set((membershipIds || []).filter(Boolean))];
@@ -83,6 +130,7 @@ export class NotificationService {
       body,
       actionUrl,
       metadata,
+      sendEmail,
       transaction
     });
   }
@@ -98,6 +146,7 @@ export class NotificationService {
     body,
     actionUrl = null,
     metadata = {},
+    sendEmail = false,
     transaction = null
   }) {
     const runner = async (t) => {
@@ -143,6 +192,7 @@ export class NotificationService {
         body,
         actionUrl,
         metadata,
+        sendEmail,
         transaction: t
       });
     };

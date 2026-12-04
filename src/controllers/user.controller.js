@@ -60,6 +60,12 @@ export class UserController {
               required: false
             },
             {
+              model: OrganizationMembership,
+              as: 'manager',
+              required: false,
+              include: [{ model: User, as: 'user', attributes: ['full_name'] }]
+            },
+            {
               model: MembershipRole,
               as: 'membershipRoles',
               include: [{ model: Role, as: 'role' }]
@@ -81,6 +87,7 @@ export class UserController {
           primary_department_id: m.primary_department_id,
           primary_location_id: m.primary_location_id,
           manager_membership_id: m.manager_membership_id,
+          manager_name: m.manager?.user?.full_name || null,
           joined_at: m.joined_at,
           email: m.user?.email,
           phone: m.user?.phone,
@@ -142,6 +149,7 @@ export class UserController {
             employee_code: b.employeeCode || null,
             job_title: b.jobTitle || null,
             primary_department_id: b.departmentId || null,
+            manager_membership_id: b.managerMembershipId || null,
             is_org_admin: Boolean(b.isOrgAdmin),
             status: 'active'
           },
@@ -439,6 +447,12 @@ export class UserController {
               required: false
             },
             {
+              model: OrganizationMembership,
+              as: 'manager',
+              required: false,
+              include: [{ model: User, as: 'user', attributes: ['full_name'] }]
+            },
+            {
               model: MembershipRole,
               as: 'membershipRoles',
               include: [{ model: Role, as: 'role' }]
@@ -469,7 +483,11 @@ export class UserController {
         const updates = {};
         if (b.jobTitle !== undefined) updates.job_title = b.jobTitle;
         if (b.employeeCode !== undefined) updates.employee_code = b.employeeCode;
-        if (b.departmentId !== undefined) updates.primary_department_id = b.departmentId;
+        if (b.departmentId !== undefined) updates.primary_department_id = b.departmentId || null;
+        if (b.managerMembershipId !== undefined) {
+          updates.manager_membership_id =
+            b.managerMembershipId && b.managerMembershipId !== mem.id ? b.managerMembershipId : null;
+        }
         if (b.isOrgAdmin !== undefined) updates.is_org_admin = b.isOrgAdmin;
         if (b.status !== undefined) updates.status = b.status;
 

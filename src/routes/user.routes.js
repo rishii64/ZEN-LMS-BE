@@ -20,6 +20,7 @@ const createUserSchema = z.object({
   fullName: z.string().min(2).max(180),
   password: z.string().min(8).nullable().optional(),
   departmentId: z.string().uuid().nullable().optional(),
+  managerMembershipId: z.string().uuid().nullable().optional(),
   roleIds: z.array(z.string().uuid()).optional(),
   employeeCode: z.string().nullable().optional(),
   jobTitle: z.string().nullable().optional(),

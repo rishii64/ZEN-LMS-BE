@@ -18,6 +18,7 @@ import { integrationsRouter } from './integration.routes.js';
 import { storageRouter } from './storage.routes.js';
 import { auditRouter } from './audit.routes.js';
 import { shortLinkRouter } from './shortLink.routes.js';
+import { searchRouter } from './search.routes.js';
 
 export function registerRoutes(app) {
   app.use('/api/v1/auth', authRouter);
@@ -44,6 +45,7 @@ export function registerRoutes(app) {
   app.use('/api/v1/integrations', integrationsRouter);
   app.use('/api/v1/storage', storageRouter);
   app.use('/api/v1/audit-logs', auditRouter);
+  app.use('/api/v1/search', searchRouter);
   app.use('/api/v1/s', shortLinkRouter);
   app.use('/s', shortLinkRouter);
 }
@@ -71,5 +73,6 @@ export {
   reportsRouter,
   integrationsRouter,
   storageRouter,
-  auditRouter
+  auditRouter,
+  searchRouter
 };

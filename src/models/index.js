@@ -97,7 +97,8 @@ import {
   IntegrationConnection,
   WebhookDelivery,
   BackgroundJobRecord,
-  ShortLink
+  ShortLink,
+  TenantAnnouncement
 } from './EngagementOpsModels.js';
 
 // --- Associations ---
@@ -161,6 +162,7 @@ OrganizationMembership.belongsTo(Department, { foreignKey: 'primary_department_i
 Department.hasMany(OrganizationMembership, { foreignKey: 'primary_department_id', as: 'members' });
 OrganizationMembership.belongsTo(Location, { foreignKey: 'primary_location_id', as: 'location' });
 Location.hasMany(OrganizationMembership, { foreignKey: 'primary_location_id', as: 'members' });
+OrganizationMembership.belongsTo(OrganizationMembership, { foreignKey: 'manager_membership_id', as: 'manager' });
 
 // Courses & Content
 Organization.hasMany(Course, { foreignKey: 'organization_id', as: 'courses' });
@@ -251,6 +253,33 @@ AuditLog.belongsTo(Organization, { foreignKey: 'organization_id', as: 'organizat
 Organization.hasMany(Notification, { foreignKey: 'organization_id', as: 'notifications' });
 Notification.belongsTo(Organization, { foreignKey: 'organization_id', as: 'organization' });
 
+TenantAnnouncement.belongsTo(Organization, { foreignKey: 'organization_id', as: 'organization' });
+TenantAnnouncement.belongsTo(Course, { foreignKey: 'course_id', as: 'course' });
+TenantAnnouncement.belongsTo(OrganizationMembership, { foreignKey: 'author_membership_id', as: 'author' });
+
+ForumThread.belongsTo(OrganizationMembership, { foreignKey: 'author_membership_id', as: 'author' });
+ForumThread.belongsTo(Course, { foreignKey: 'course_id', as: 'course' });
+ForumThread.hasMany(ForumPost, { foreignKey: 'thread_id', as: 'posts' });
+ForumPost.belongsTo(ForumThread, { foreignKey: 'thread_id', as: 'thread' });
+ForumPost.belongsTo(OrganizationMembership, { foreignKey: 'author_membership_id', as: 'author' });
+
+Survey.belongsTo(Course, { foreignKey: 'course_id', as: 'course' });
+Survey.hasMany(SurveyResponse, { foreignKey: 'survey_id', as: 'responses' });
+SurveyResponse.belongsTo(Survey, { foreignKey: 'survey_id', as: 'survey' });
+SurveyResponse.belongsTo(OrganizationMembership, { foreignKey: 'membership_id', as: 'membership' });
+
+Policy.hasMany(PolicyAcknowledgement, { foreignKey: 'policy_id', as: 'acknowledgements' });
+PolicyAcknowledgement.belongsTo(Policy, { foreignKey: 'policy_id', as: 'policy' });
+PolicyAcknowledgement.belongsTo(OrganizationMembership, { foreignKey: 'membership_id', as: 'membership' });
+
+EvidenceRecord.belongsTo(OrganizationMembership, { foreignKey: 'membership_id', as: 'membership' });
+EvidenceRecord.belongsTo(OrganizationMembership, { foreignKey: 'verified_by_membership_id', as: 'verifier' });
+EvidenceRecord.belongsTo(Course, { foreignKey: 'course_id', as: 'course' });
+EvidenceRecord.belongsTo(ContentAsset, { foreignKey: 'asset_id', as: 'asset' });
+
+SavedReport.hasMany(ScheduledReport, { foreignKey: 'saved_report_id', as: 'schedules' });
+ScheduledReport.belongsTo(SavedReport, { foreignKey: 'saved_report_id', as: 'savedReport' });
+
 export {
   sequelize,
   withTenantContext,
@@ -332,5 +361,6 @@ export {
   IntegrationConnection,
   WebhookDelivery,
   BackgroundJobRecord,
-  ShortLink
+  ShortLink,
+  TenantAnnouncement
 };

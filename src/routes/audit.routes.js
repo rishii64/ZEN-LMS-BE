@@ -8,3 +8,4 @@ export const auditRouter = express.Router();
 auditRouter.use(requireAuth, resolveTenant);
 
 auditRouter.get('/', requirePermission('audit_logs', 'view'), AuditController.listLogs);
+auditRouter.get('/export', requirePermission('audit_logs', 'export'), AuditController.exportLogs);

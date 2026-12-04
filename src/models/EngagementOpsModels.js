@@ -338,3 +338,19 @@ ShortLink.init(
   },
   { sequelize, tableName: 'short_links', modelName: 'ShortLink', updatedAt: false }
 );
+
+export class TenantAnnouncement extends Model {}
+TenantAnnouncement.init(
+  {
+    id: { type: DataTypes.UUID, defaultValue: DataTypes.UUIDV4, primaryKey: true },
+    organization_id: { type: DataTypes.UUID, allowNull: false },
+    course_id: { type: DataTypes.UUID },
+    author_membership_id: { type: DataTypes.UUID, allowNull: false },
+    title: { type: DataTypes.STRING(220), allowNull: false },
+    body: { type: DataTypes.TEXT, allowNull: false },
+    severity: { type: DataTypes.STRING(20), allowNull: false, defaultValue: 'info' },
+    is_pinned: { type: DataTypes.BOOLEAN, allowNull: false, defaultValue: false },
+    expires_at: { type: DataTypes.DATE }
+  },
+  { sequelize, tableName: 'tenant_announcements', modelName: 'TenantAnnouncement' }
+);

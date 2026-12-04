@@ -31,9 +31,9 @@ function getTransporter() {
   return cachedTransporter;
 }
 
-export async function sendMail({ to, subject, html, text }) {
+export async function sendMail({ to, subject, html, text, attachments = [] }) {
   if (env.isTest || env.MAIL_DRIVER !== 'smtp' || !env.SMTP_HOST) {
-    logger.info({ to, subject, text }, '[mail:console] Email dispatched');
+    logger.info({ to, subject, attachments: attachments.map((a) => a.filename) }, '[mail:console] Email dispatched');
     return { driver: 'console', messageId: `console-${Date.now()}` };
   }
 
@@ -43,7 +43,8 @@ export async function sendMail({ to, subject, html, text }) {
     to,
     subject,
     text,
-    html
+    html,
+    ...(attachments.length ? { attachments } : {})
   });
 
   logger.info({ to, subject, messageId: info.messageId }, '[mail:smtp] Email sent');
@@ -134,6 +135,93 @@ export async function sendTenantInviteEmail({ to, fullName, organizationName, in
         <p style="margin: 20px 0 0; font-size: 12px; line-height: 1.5; color: #64748b;">
           This invitation expires in 7 days.
         </p>
+      </div>
+    </div>
+  `;
+
+  return sendMail({ to, subject, html, text });
+}
+
+function escapeHtml(str) {
+  return String(str || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+export async function sendReportEmail({ to, organizationName, reportName, format, filename, buffer, rowCount }) {
+  if (!to) return null;
+  const safeOrg = organizationName || 'ZenLearn LMS';
+  const subject = `[${safeOrg}] Scheduled Report: ${reportName} (${String(format).toUpperCase()})`;
+  const text = [
+    `Organization: ${safeOrg}`,
+    `Report: ${reportName}`,
+    `Format: ${String(format).toUpperCase()}`,
+    `Records included: ${rowCount}`,
+    '',
+    'Your scheduled report is attached to this email.'
+  ].join('\n');
+
+  const html = `
+    <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; max-width: 560px; margin: 0 auto; padding: 24px; color: #0f172a;">
+      <div style="background: #ffffff; border: 1px solid #e2e8f0; border-radius: 16px; padding: 28px;">
+        <p style="margin: 0 0 8px; font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em; color: #2563eb;">
+          ${escapeHtml(safeOrg)} Scheduled Report
+        </p>
+        <h2 style="margin: 0 0 10px; font-size: 18px; font-weight: 700;">${escapeHtml(reportName)}</h2>
+        <p style="margin: 0 0 16px; font-size: 14px; color: #475569;">
+          Your scheduled <strong>${escapeHtml(String(format).toUpperCase())}</strong> export is attached (${Number(rowCount)} record(s)).
+        </p>
+      </div>
+    </div>
+  `;
+
+  return sendMail({
+    to,
+    subject,
+    html,
+    text,
+    attachments: [{ filename, content: buffer }]
+  });
+}
+
+export async function sendNotificationEmail({ to, fullName, organizationName, title, body, actionUrl }) {
+  if (!to) return null;
+  const safeName = fullName || 'Learner';
+  const safeOrg = organizationName || 'ZenLearn LMS';
+  const resolvedUrl = actionUrl
+    ? actionUrl.startsWith('http')
+      ? actionUrl
+      : `${env.APP_BASE_URL}${actionUrl.startsWith('/') ? actionUrl : `/${actionUrl}`}`
+    : env.APP_BASE_URL;
+
+  const subject = `[${safeOrg}] ${title}`;
+  const text = [
+    `Hi ${safeName},`,
+    '',
+    title,
+    body || '',
+    '',
+    `Open in LMS: ${resolvedUrl}`
+  ].join('\n');
+
+  const html = `
+    <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; max-width: 560px; margin: 0 auto; padding: 24px; color: #0f172a;">
+      <div style="background: #ffffff; border: 1px solid #e2e8f0; border-radius: 16px; padding: 28px;">
+        <p style="margin: 0 0 8px; font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em; color: #2563eb;">
+          ${escapeHtml(safeOrg)} Notification
+        </p>
+        <h2 style="margin: 0 0 12px; font-size: 18px; font-weight: 700; color: #0f172a;">
+          ${escapeHtml(title)}
+        </h2>
+        <p style="margin: 0 0 18px; font-size: 14px; line-height: 1.6; color: #475569;">
+          Hi ${escapeHtml(safeName)},<br /><br />
+          ${escapeHtml(body || title)}
+        </p>
+        <a href="${escapeHtml(resolvedUrl)}" style="display: inline-block; background: #2563eb; color: #ffffff; text-decoration: none; font-weight: 600; font-size: 13px; padding: 10px 20px; border-radius: 10px;">
+          Open Workspace
+        </a>
       </div>
     </div>
   `;

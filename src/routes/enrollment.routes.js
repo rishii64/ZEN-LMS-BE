@@ -31,6 +31,7 @@ enrollmentsRouter.delete('/offerings/:offeringId', requirePermission('courses', 
 
 // Live / Classroom Training Sessions & Attendance
 enrollmentsRouter.get('/sessions', requirePermission('enrollments', 'view'), EnrollmentController.listSessions);
+enrollmentsRouter.get('/sessions/:sessionId/ics', requirePermission('enrollments', 'view'), EnrollmentController.exportSessionIcs);
 enrollmentsRouter.post('/sessions', requirePermission('courses', 'edit'), EnrollmentController.createSession);
 enrollmentsRouter.patch('/sessions/:sessionId', requirePermission('courses', 'edit'), EnrollmentController.updateSession);
 enrollmentsRouter.delete('/sessions/:sessionId', requirePermission('courses', 'edit'), EnrollmentController.deleteSession);

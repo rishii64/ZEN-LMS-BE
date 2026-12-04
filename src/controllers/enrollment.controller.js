@@ -748,10 +748,12 @@ export class EnrollmentController {
     try {
       const courseId = req.query.courseId || null;
       const offeringId = req.query.offeringId || null;
+      const instructorId = req.query.instructorId || null;
       const rows = await withTenantContext(req.organizationId, async (t) => {
         const whereClause = { organization_id: req.organizationId };
         if (courseId) whereClause.course_id = courseId;
         if (offeringId) whereClause.offering_id = offeringId;
+        if (instructorId) whereClause.instructor_membership_id = instructorId;
 
         const sessions = await LearningSession.findAll({
           where: whereClause,
@@ -843,8 +845,9 @@ export class EnrollmentController {
           extraMembershipIds: [session.instructor_membership_id, req.membership.id],
           extraUserIds: [req.user.id],
           includeAdmins: true,
+          sendEmail: true,
           title: `New Live Class: ${session.title}`,
-          body: `Scheduled ${session.session_type.replace('_', ' ')} session for ${course.title}.`,
+          body: `Scheduled ${session.session_type.replace('_', ' ')} session for ${course.title} (${new Date(session.starts_at).toLocaleString()}).`,
           actionUrl: '/enrollments',
           metadata: { type: 'live_session_created', sessionId: session.id, courseId: b.courseId },
           transaction: t
@@ -865,24 +868,118 @@ export class EnrollmentController {
       const updated = await withTenantContext(req.organizationId, async (t) => {
         const session = await LearningSession.findOne({
           where: { id: req.params.sessionId, organization_id: req.organizationId },
+          include: [{ model: Course, as: 'course', attributes: ['id', 'title'] }],
           transaction: t
         });
         if (!session) throw new NotFoundError('Learning Session');
 
+        const nextStart = b.startsAt !== undefined ? new Date(b.startsAt) : new Date(session.starts_at);
+        const nextEnd = b.endsAt !== undefined ? new Date(b.endsAt) : new Date(session.ends_at);
+        if (Number.isNaN(nextStart.getTime()) || Number.isNaN(nextEnd.getTime()) || nextEnd.getTime() <= nextStart.getTime()) {
+          throw new BadRequestError('Session end time must be after start time.');
+        }
+
+        const timeChanged =
+          (b.startsAt !== undefined && Math.abs(nextStart.getTime() - new Date(session.starts_at).getTime()) > 1000) ||
+          (b.endsAt !== undefined && Math.abs(nextEnd.getTime() - new Date(session.ends_at).getTime()) > 1000);
+
         const updates = {};
         if (b.title !== undefined) updates.title = b.title;
         if (b.description !== undefined) updates.description = b.description;
+        if (b.offeringId !== undefined) updates.offering_id = b.offeringId || null;
+        if (b.instructorMembershipId !== undefined) updates.instructor_membership_id = b.instructorMembershipId || null;
         if (b.sessionType !== undefined) updates.session_type = b.sessionType;
         if (b.meetingUrl !== undefined) updates.meeting_url = b.meetingUrl;
         if (b.locationName !== undefined) updates.location_name = b.locationName;
-        if (b.startsAt !== undefined) updates.starts_at = b.startsAt;
-        if (b.endsAt !== undefined) updates.ends_at = b.endsAt;
-        if (b.status !== undefined) updates.status = b.status;
+        if (b.startsAt !== undefined) updates.starts_at = nextStart;
+        if (b.endsAt !== undefined) updates.ends_at = nextEnd;
+        if (b.status !== undefined) {
+          updates.status = b.status;
+        } else if (timeChanged && session.status === 'scheduled') {
+          updates.status = 'rescheduled';
+        }
         if (b.rescheduledReason !== undefined) updates.rescheduled_reason = b.rescheduledReason;
+
         await session.update(updates, { transaction: t });
+
+        const becameRescheduledOrCancelled =
+          timeChanged || updates.status === 'rescheduled' || updates.status === 'cancelled';
+
+        if (becameRescheduledOrCancelled) {
+          const isCancelled = updates.status === 'cancelled';
+          const reasonSuffix = session.rescheduled_reason ? ` Reason: ${session.rescheduled_reason}` : '';
+          await NotificationService.notifyCourseAudience({
+            organizationId: req.organizationId,
+            courseId: session.course_id,
+            offeringId: session.offering_id || null,
+            extraMembershipIds: [session.instructor_membership_id, req.membership.id],
+            includeAdmins: true,
+            sendEmail: true,
+            title: isCancelled
+              ? `Session Cancelled: ${session.title}`
+              : `Session Rescheduled: ${session.title}`,
+            body: isCancelled
+              ? `${session.title} (${session.course?.title || 'Course'}) was cancelled.${reasonSuffix}`
+              : `${session.title} (${session.course?.title || 'Course'}) is now scheduled for ${nextStart.toLocaleString()}.${reasonSuffix}`,
+            actionUrl: '/enrollments',
+            metadata: { type: isCancelled ? 'live_session_cancelled' : 'live_session_rescheduled', sessionId: session.id, courseId: session.course_id },
+            transaction: t
+          });
+        }
+
         return session;
       });
+      await auditFromReq(req, 'sessions.updated', 'learning_session', updated.id, { status: updated.status });
       return res.status(200).json({ data: updated });
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  static async exportSessionIcs(req, res, next) {
+    try {
+      const session = await withTenantContext(req.organizationId, async (t) => {
+        const record = await LearningSession.findOne({
+          where: { id: req.params.sessionId, organization_id: req.organizationId },
+          include: [{ model: Course, as: 'course', attributes: ['title'] }],
+          transaction: t
+        });
+        if (!record) throw new NotFoundError('Learning Session');
+        return record;
+      });
+
+      const formatIcsDate = (d) =>
+        new Date(d).toISOString().replace(/[-:]/g, '').replace(/\.\d{3}Z$/, 'Z');
+      const escapeIcs = (str) =>
+        String(str || '')
+          .replace(/\\/g, '\\\\')
+          .replace(/\n/g, '\\n')
+          .replace(/,/g, '\\,')
+          .replace(/;/g, '\\;');
+
+      const lines = [
+        'BEGIN:VCALENDAR',
+        'VERSION:2.0',
+        'PRODID:-//Enterprise LMS//Live Sessions//EN',
+        'CALSCALE:GREGORIAN',
+        'METHOD:PUBLISH',
+        'BEGIN:VEVENT',
+        `UID:${session.id}@lms.local`,
+        `DTSTAMP:${formatIcsDate(new Date())}`,
+        `DTSTART:${formatIcsDate(session.starts_at)}`,
+        `DTEND:${formatIcsDate(session.ends_at)}`,
+        `SUMMARY:${escapeIcs(`${session.title}${session.course?.title ? ` — ${session.course.title}` : ''}`)}`,
+        `DESCRIPTION:${escapeIcs([session.description, session.meeting_url ? `Join URL: ${session.meeting_url}` : null].filter(Boolean).join('\\n'))}`,
+        `LOCATION:${escapeIcs(session.location_name || session.meeting_url || 'Virtual')}`,
+        session.meeting_url ? `URL:${session.meeting_url}` : null,
+        `STATUS:${session.status === 'cancelled' ? 'CANCELLED' : 'CONFIRMED'}`,
+        'END:VEVENT',
+        'END:VCALENDAR'
+      ].filter(Boolean);
+
+      res.setHeader('Content-Type', 'text/calendar; charset=utf-8');
+      res.setHeader('Content-Disposition', `attachment; filename="session-${session.id.slice(0, 8)}.ics"`);
+      return res.status(200).send(`${lines.join('\r\n')}\r\n`);
     } catch (err) {
       next(err);
     }
@@ -914,12 +1011,20 @@ export class EnrollmentController {
         });
         if (!session) throw new NotFoundError('Learning Session');
 
+        const canManageAttendance = Boolean(
+          req.membership?.is_org_admin ||
+            hasInstructorRole(req.roles || []) ||
+            req.effectivePermissions?.['courses:edit'] ||
+            req.effectivePermissions?.['courses:manage']
+        );
+
         const enrWhere = {
           organization_id: req.organizationId,
           course_id: session.course_id,
           status: { [Op.in]: ['active', 'completed'] }
         };
         if (session.offering_id) enrWhere.offering_id = session.offering_id;
+        if (!canManageAttendance) enrWhere.membership_id = req.membership.id;
 
         const enrollments = await Enrollment.findAll({
           where: enrWhere,

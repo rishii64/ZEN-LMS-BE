@@ -1,5 +1,3 @@
-import PDFDocument from 'pdfkit';
-import XLSX from 'xlsx';
 import { Op } from 'sequelize';
 import {
   OrganizationMembership,
@@ -11,15 +9,116 @@ import {
   Lesson,
   LearningProgress,
   LearningSession,
+  Attendance,
   Enrollment,
+  Assessment,
+  AssessmentAttempt,
   Grade,
   Certificate,
+  LearningEvent,
+  ForumThread,
+  ForumPost,
+  Survey,
+  SurveyResponse,
+  TenantAnnouncement,
   AuditLog,
   User,
   CompletionRecord,
+  SavedReport,
+  ScheduledReport,
   withTenantContext
 } from '../models/index.js';
+import { NotFoundError } from '../utils/errors.js';
 import { auditFromReq } from '../services/audit.service.js';
+import {
+  buildReportRows,
+  generateReportBuffer,
+  ReportDeliveryService
+} from '../services/reportDelivery.service.js';
+
+async function buildEngagementMetrics(organizationId, t) {
+  const thirtyDaysAgo = new Date(Date.now() - 30 * 86400 * 1000);
+  const [
+    eventsCount,
+    completionRows,
+    activeRecentEvents,
+    threadsCount,
+    repliesCount,
+    surveysCount,
+    surveyResponses,
+    sessionsCount,
+    attendanceRows,
+    announcementsCount
+  ] = await Promise.all([
+    LearningEvent.count({ where: { organization_id: organizationId }, transaction: t }),
+    CompletionRecord.findAll({
+      where: { organization_id: organizationId },
+      attributes: ['total_learning_seconds'],
+      transaction: t
+    }),
+    LearningEvent.findAll({
+      where: { organization_id: organizationId, created_at: { [Op.gte]: thirtyDaysAgo } },
+      attributes: ['membership_id'],
+      transaction: t
+    }),
+    ForumThread.count({ where: { organization_id: organizationId }, transaction: t }),
+    ForumPost.count({ where: { organization_id: organizationId }, transaction: t }),
+    Survey.count({ where: { organization_id: organizationId, is_active: true }, transaction: t }),
+    SurveyResponse.findAll({
+      where: { organization_id: organizationId },
+      attributes: ['rating'],
+      transaction: t
+    }),
+    LearningSession.count({ where: { organization_id: organizationId }, transaction: t }),
+    Attendance.findAll({
+      where: { organization_id: organizationId },
+      attributes: ['status'],
+      transaction: t
+    }),
+    TenantAnnouncement.count({ where: { organization_id: organizationId }, transaction: t })
+  ]);
+
+  const totalSeconds = completionRows.reduce((s, r) => s + Number(r.total_learning_seconds || 0), 0);
+  const activeLearners30d = new Set(activeRecentEvents.map((e) => e.membership_id).filter(Boolean)).size;
+  const rated = surveyResponses.filter((r) => r.rating !== null && r.rating !== undefined);
+  const avgRating = rated.length
+    ? Math.round((rated.reduce((s, r) => s + Number(r.rating), 0) / rated.length) * 100) / 100
+    : null;
+  const attendedCount = attendanceRows.filter((a) => a.status === 'present' || a.status === 'late').length;
+  const attendanceRate = attendanceRows.length
+    ? Math.round((attendedCount / attendanceRows.length) * 100)
+    : 0;
+
+  return {
+    learning_events_count: eventsCount,
+    total_learning_hours: Math.round((totalSeconds / 3600) * 100) / 100,
+    active_learners_30d: activeLearners30d,
+    forum_threads_count: threadsCount,
+    forum_replies_count: repliesCount,
+    surveys_count: surveysCount,
+    survey_responses_count: surveyResponses.length,
+    average_survey_rating: avgRating,
+    sessions_count: sessionsCount,
+    attendance_records_count: attendanceRows.length,
+    attendance_rate_percent: attendanceRate,
+    announcements_count: announcementsCount
+  };
+}
+
+function extractReportFilters(query) {
+  const cols = query.columns
+    ? String(query.columns).split(',').map((c) => c.trim()).filter(Boolean)
+    : undefined;
+  return {
+    dateFrom: query.dateFrom || undefined,
+    dateTo: query.dateTo || undefined,
+    departmentId: query.departmentId || undefined,
+    courseId: query.courseId || undefined,
+    status: query.status || undefined,
+    isMandatory: query.isMandatory === 'true' ? true : undefined,
+    columns: cols
+  };
+}
 
 export class ReportController {
   static async getDashboard(req, res, next) {
@@ -213,104 +312,257 @@ export class ReportController {
     }
   }
 
+  static async getEngagementSummary(req, res, next) {
+    try {
+      const summary = await withTenantContext(req.organizationId, (t) =>
+        buildEngagementMetrics(req.organizationId, t)
+      );
+      return res.status(200).json({ data: summary });
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  static async runReport(req, res, next) {
+    try {
+      const reportType = String(req.query.type || 'enrollments');
+      const filters = extractReportFilters(req.query);
+      const rows = await buildReportRows(req.organizationId, reportType, filters);
+      return res.status(200).json({ type: reportType, data: rows });
+    } catch (err) {
+      next(err);
+    }
+  }
+
   static async exportReport(req, res, next) {
     try {
       const reportType = String(req.query.type || 'enrollments');
       const format = String(req.query.format || 'csv').toLowerCase();
+      const filters = extractReportFilters(req.query);
 
-      const rows = await withTenantContext(req.organizationId, async (t) => {
-        if (reportType === 'completions' || reportType === 'enrollments') {
-          const enrollments = await Enrollment.findAll({
-            where: { organization_id: req.organizationId },
-            include: [
-              {
-                model: OrganizationMembership,
-                as: 'membership',
-                include: [
-                  { model: User, as: 'user', attributes: ['full_name', 'email'] },
-                  { model: Department, as: 'department', attributes: ['name'] }
-                ]
-              },
-              { model: Course, as: 'course', attributes: ['title'] },
-              { model: CompletionRecord, as: 'completion', attributes: ['completion_percent'] }
-            ],
-            order: [['created_at', 'DESC']],
-            limit: 500,
-            transaction: t
-          });
-
-          return enrollments.map((e) => ({
-            learner_name: e.membership?.user?.full_name || '',
-            email: e.membership?.user?.email || '',
-            department: e.membership?.department?.name || '',
-            course: e.course?.title || '',
-            status: e.status,
-            is_mandatory: e.is_mandatory,
-            completion_percent: e.completion?.completion_percent || 0,
-            due_date: e.due_date,
-            enrolled_at: e.enrolled_at,
-            completed_at: e.completed_at
-          }));
-        }
-
-        if (reportType === 'certificates') {
-          const certs = await Certificate.findAll({
-            where: { organization_id: req.organizationId },
-            order: [['issued_at', 'DESC']],
-            limit: 500,
-            transaction: t
-          });
-          return certs.map((c) => ({
-            certificate_number: c.certificate_number,
-            recipient_name: c.recipient_name,
-            course_title: c.course_title,
-            issued_at: c.issued_at,
-            expires_at: c.expires_at,
-            revoked_at: c.revoked_at
-          }));
-        }
-
-        return [];
-      });
-
+      const rows = await buildReportRows(req.organizationId, reportType, filters);
       await auditFromReq(req, 'report.exported', 'report', reportType, { format, rowCount: rows.length });
 
-      if (format === 'xlsx') {
-        const ws = XLSX.utils.json_to_sheet(rows);
-        const wb = XLSX.utils.book_new();
-        XLSX.utils.book_append_sheet(wb, ws, reportType);
-        const buf = XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' });
-        res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
-        res.setHeader('Content-Disposition', `attachment; filename="${reportType}-report.xlsx"`);
-        return res.send(buf);
-      }
+      const { contentType, filename, buffer } = await generateReportBuffer({
+        organizationName: req.organization?.name || 'Enterprise LMS',
+        reportTitle: `${reportType.toUpperCase()} REPORT`,
+        reportType,
+        rows,
+        format
+      });
+      res.setHeader('Content-Type', contentType);
+      res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+      return res.send(buffer);
+    } catch (err) {
+      next(err);
+    }
+  }
 
-      if (format === 'pdf') {
-        const doc = new PDFDocument({ margin: 36, size: 'A4' });
-        res.setHeader('Content-Type', 'application/pdf');
-        res.setHeader('Content-Disposition', `attachment; filename="${reportType}-report.pdf"`);
-        doc.pipe(res);
-        doc.fontSize(18).text(`${req.organization?.name || 'Enterprise LMS'} — ${reportType.toUpperCase()} REPORT`);
-        doc.fontSize(10).fillColor('#64748b').text(`Generated: ${new Date().toISOString()} | Rows: ${rows.length}`);
-        doc.moveDown();
-        doc.fillColor('#0f172a').fontSize(9);
-        for (const row of rows.slice(0, 80)) {
-          doc.text(Object.entries(row).map(([k, v]) => `${k}: ${v ?? '-'}`).join(' | '));
-          doc.moveDown(0.3);
-        }
-        doc.end();
-        return;
-      }
+  // Saved Reports
+  static async listSavedReports(req, res, next) {
+    try {
+      const rows = await withTenantContext(req.organizationId, async (t) => {
+        return SavedReport.findAll({
+          where: { organization_id: req.organizationId },
+          order: [['created_at', 'DESC']],
+          transaction: t
+        });
+      });
+      return res.status(200).json({ data: rows });
+    } catch (err) {
+      next(err);
+    }
+  }
 
-      // Default CSV
-      const headers = rows.length ? Object.keys(rows[0]) : ['empty'];
-      const csvLines = [
-        headers.join(','),
-        ...rows.map((r) => headers.map((h) => `"${String(r[h] ?? '').replace(/"/g, '""')}"`).join(','))
-      ];
-      res.setHeader('Content-Type', 'text/csv');
-      res.setHeader('Content-Disposition', `attachment; filename="${reportType}-report.csv"`);
-      return res.send(csvLines.join('\n'));
+  static async createSavedReport(req, res, next) {
+    try {
+      const b = req.body;
+      const created = await withTenantContext(req.organizationId, async (t) => {
+        return SavedReport.create(
+          {
+            organization_id: req.organizationId,
+            created_by_membership_id: req.membership.id,
+            name: b.name,
+            report_type: b.reportType,
+            definition: b.definition || {}
+          },
+          { transaction: t }
+        );
+      });
+      await auditFromReq(req, 'report.saved', 'saved_report', created.id, { name: created.name });
+      return res.status(201).json({ data: created });
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  static async deleteSavedReport(req, res, next) {
+    try {
+      await withTenantContext(req.organizationId, async (t) => {
+        const sr = await SavedReport.findOne({
+          where: { id: req.params.id, organization_id: req.organizationId },
+          transaction: t
+        });
+        if (!sr) throw new NotFoundError('Saved Report');
+        await sr.destroy({ transaction: t });
+      });
+      return res.status(200).json({ success: true });
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  static async runSavedReport(req, res, next) {
+    try {
+      const result = await withTenantContext(req.organizationId, async (t) => {
+        const sr = await SavedReport.findOne({
+          where: { id: req.params.id, organization_id: req.organizationId },
+          transaction: t
+        });
+        if (!sr) throw new NotFoundError('Saved Report');
+        const rows = await buildReportRows(req.organizationId, sr.report_type, sr.definition || {}, t);
+        return { savedReport: sr, rows };
+      });
+      return res.status(200).json({ data: result.rows, savedReport: result.savedReport });
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  static async exportSavedReport(req, res, next) {
+    try {
+      const format = String(req.query.format || 'csv').toLowerCase();
+      const { saved, rows } = await withTenantContext(req.organizationId, async (t) => {
+        const sr = await SavedReport.findOne({
+          where: { id: req.params.id, organization_id: req.organizationId },
+          transaction: t
+        });
+        if (!sr) throw new NotFoundError('Saved Report');
+        const rows = await buildReportRows(req.organizationId, sr.report_type, sr.definition || {}, t);
+        return { saved: sr, rows };
+      });
+
+      const { contentType, filename, buffer } = await generateReportBuffer({
+        organizationName: req.organization?.name || 'Enterprise LMS',
+        reportTitle: saved.name,
+        reportType: saved.report_type,
+        rows,
+        format
+      });
+      res.setHeader('Content-Type', contentType);
+      res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+      return res.send(buffer);
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  // Scheduled Reports
+  static async listSchedules(req, res, next) {
+    try {
+      const rows = await withTenantContext(req.organizationId, async (t) => {
+        return ScheduledReport.findAll({
+          where: { organization_id: req.organizationId },
+          include: [{ model: SavedReport, as: 'savedReport', attributes: ['id', 'name', 'report_type'] }],
+          order: [['created_at', 'DESC']],
+          transaction: t
+        });
+      });
+      return res.status(200).json({
+        data: rows.map((s) => ({
+          ...s.toJSON(),
+          report_name: s.savedReport?.name || 'Saved Report',
+          report_type: s.savedReport?.report_type || 'enrollments'
+        }))
+      });
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  static async createSchedule(req, res, next) {
+    try {
+      const b = req.body;
+      const freqCronMap = {
+        daily: '0 8 * * *',
+        weekly: '0 8 * * 1',
+        monthly: '0 8 1 * *'
+      };
+      const cronExpression = b.cronExpression || freqCronMap[b.frequency || 'weekly'] || '0 8 * * 1';
+
+      const created = await withTenantContext(req.organizationId, async (t) => {
+        const saved = await SavedReport.findOne({
+          where: { id: b.savedReportId, organization_id: req.organizationId },
+          transaction: t
+        });
+        if (!saved) throw new NotFoundError('Saved Report');
+
+        return ScheduledReport.create(
+          {
+            organization_id: req.organizationId,
+            saved_report_id: saved.id,
+            cron_expression: cronExpression,
+            recipients: b.recipients,
+            export_format: b.exportFormat || 'csv',
+            is_active: b.isActive !== false
+          },
+          { transaction: t }
+        );
+      });
+
+      await auditFromReq(req, 'report.scheduled', 'scheduled_report', created.id, {
+        cron: created.cron_expression,
+        recipientsCount: created.recipients?.length || 0
+      });
+      return res.status(201).json({ data: created });
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  static async updateSchedule(req, res, next) {
+    try {
+      const b = req.body;
+      const updated = await withTenantContext(req.organizationId, async (t) => {
+        const sch = await ScheduledReport.findOne({
+          where: { id: req.params.id, organization_id: req.organizationId },
+          transaction: t
+        });
+        if (!sch) throw new NotFoundError('Scheduled Report');
+        const updates = {};
+        if (b.isActive !== undefined) updates.is_active = Boolean(b.isActive);
+        if (b.exportFormat !== undefined) updates.export_format = b.exportFormat;
+        if (Array.isArray(b.recipients)) updates.recipients = b.recipients;
+        await sch.update(updates, { transaction: t });
+        return sch;
+      });
+      return res.status(200).json({ data: updated });
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  static async deleteSchedule(req, res, next) {
+    try {
+      await withTenantContext(req.organizationId, async (t) => {
+        const sch = await ScheduledReport.findOne({
+          where: { id: req.params.id, organization_id: req.organizationId },
+          transaction: t
+        });
+        if (!sch) throw new NotFoundError('Scheduled Report');
+        await sch.destroy({ transaction: t });
+      });
+      return res.status(200).json({ success: true });
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  static async runScheduleNow(req, res, next) {
+    try {
+      const result = await ReportDeliveryService.deliverSchedule(req.organizationId, req.params.id);
+      await auditFromReq(req, 'report.schedule_executed', 'scheduled_report', req.params.id, result);
+      return res.status(200).json({ success: true, data: result });
     } catch (err) {
       next(err);
     }
